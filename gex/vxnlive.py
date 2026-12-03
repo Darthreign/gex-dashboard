@@ -29,7 +29,7 @@ import json
 import logging
 import threading
 import time
-from datetime import datetime
+from datetime import datetime, timedelta
 
 import pandas as pd
 
@@ -55,11 +55,22 @@ AGGREGATION_S = 1.0          # cotations regroupées par dxFeed : une par second
 UNIVERSE_REFRESH_S = 3600
 OFF_SESSION_SLEEP_S = 30.0
 FRESH_S = 120.0              # au-delà, le flux est considéré muet (repli 15 min)
+# Connexion ouverte avant l'ouverture : la première bougie (9h30) doit déjà
+# avoir ses cotations ; elle était perdue le 27/11 (connexion à 9h30, calcul à 9h31).
+PRE_OPEN_MIN = 5
+# Cotations figées depuis plus longtemps : marché fermé (férié, séance courte
+# comme le 27/11 après 13h) ; rien n'est calculé ni écrit.
+QUOTES_STALE_S = 60.0
 
 
 def in_session(now_et: datetime) -> bool:
     from .scheduler import MARKET_CLOSE, MARKET_OPEN
     return now_et.weekday() < 5 and MARKET_OPEN <= now_et.time() <= MARKET_CLOSE
+
+
+def in_connect_window(now_et: datetime) -> bool:
+    """Plage de connexion : la séance, ouverte PRE_OPEN_MIN minutes plus tôt."""
+    return in_session(now_et) or in_session(now_et + timedelta(minutes=PRE_OPEN_MIN))
 
 
 def select_universe(chain: pd.DataFrame, now_et: datetime) -> pd.DataFrame:
@@ -82,6 +93,7 @@ class VxnLive:
         self._closed: Bar | None = None
         self._last: dict | None = None
         self._last_ok = 0.0
+        self._last_change = 0.0      # dernière cotation qui a CHANGÉ (pas le premier envoi)
 
     # ------------------------------------------------------------ calcul
     def ingest_quote(self, item: dict) -> None:
@@ -91,8 +103,17 @@ class VxnLive:
             return
         if bid != bid or ask != ask:             # NaN : contrat sans cotation
             bid, ask = 0.0, 0.0
+        q = (float(bid), float(ask))
         with self.lock:
-            self._quotes[sym] = (float(bid), float(ask))
+            old = self._quotes.get(sym)
+            if old is not None and old != q:
+                self._last_change = time.time()
+            self._quotes[sym] = q
+
+    def quotes_live(self, max_age: float = QUOTES_STALE_S) -> bool:
+        """Les cotations bougent-elles encore ? Faux un jour férié ou après une
+        clôture anticipée, où dxFeed ne renvoie que des prix figés."""
+        return time.time() - self._last_change < max_age
 
     def chain(self) -> pd.DataFrame:
         with self.lock:
@@ -175,7 +196,7 @@ class VxnLive:
     def _run(self) -> None:
         backoff = BACKOFF_START
         while True:
-            if not in_session(datetime.now(ET)):
+            if not in_connect_window(datetime.now(ET)):
                 self._state = "hors séance"
                 time.sleep(OFF_SESSION_SLEEP_S)
                 continue
@@ -263,16 +284,25 @@ class VxnLive:
                 if subscribed and now_mono >= next_compute:
                     next_compute = now_mono + COMPUTE_S
                     now_et = datetime.now(ET)
-                    if not in_session(now_et):
+                    if not in_connect_window(now_et):
                         self.flush()
                         self.publish()
                         log.info("VXN continu : fin de séance")
                         return
-                    try:
-                        self.tick(now_et, rate)
-                        self.publish()
-                    except Exception:  # noqa: BLE001 — un cycle raté n'arrête pas le flux
-                        log.exception("VXN continu : recalcul en échec")
+                    if not in_session(now_et):
+                        pass                     # avant 9h30 : on reçoit, on ne calcule pas
+                    elif not self.quotes_live():
+                        if self._bar is not None:
+                            self.flush()
+                            self.publish()
+                            log.info("VXN continu : cotations figées depuis %.0f s, "
+                                     "marché fermé — rien n'est écrit", QUOTES_STALE_S)
+                    else:
+                        try:
+                            self.tick(now_et, rate)
+                            self.publish()
+                        except Exception:  # noqa: BLE001 — un cycle raté n'arrête pas le flux
+                            log.exception("VXN continu : recalcul en échec")
                 if now_mono > deadline:
                     log.info("VXN continu : renouvellement périodique de l'univers")
                     return

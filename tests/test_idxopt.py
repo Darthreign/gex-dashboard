@@ -106,3 +106,24 @@ def test_regle_unique_dxfeed_sinon_cboe():
     argument : l'approximation q=0 vit dans le Black-Scholes maison, donc elle
     frappe les deux sources à égalité (cf. NATIVE_INDEX)."""
     assert set(idxopt.NATIVE_INDEX) == {"SPX", "NDX", "SPY", "QQQ"}
+
+
+def test_condition_darret_tolere_quelques_contrats_sans_iv():
+    """Des strikes NDXP ne reçoivent plus d'IV (02/12/2026) : exiger 100 %
+    faisait attendre chaque lot jusqu'au plafond de 90 s. On coupe dès que 75 %
+    au moins ont leur IV et que plus rien n'arrive depuis 3 s."""
+    t = {"now": 0.0}
+    syms = [f"s{i}" for i in range(100)]
+    check = _all_have_iv(syms, clock=lambda: t["now"])
+    part = {s: {"iv": 0.2} for s in syms[:89]}
+    assert not check(part)               # nouveau compte : on attend
+    t["now"] = 2.0
+    assert not check(part)               # immobile depuis 2 s seulement
+    t["now"] = 3.5
+    assert check(part)                   # immobile depuis 3,5 s, 89 % : on coupe
+    peu = _all_have_iv(syms, clock=lambda: t["now"])
+    few = {s: {"iv": 0.2} for s in syms[:50]}
+    assert not peu(few)
+    t["now"] = 60.0
+    assert not peu(few)                  # 50 % : jamais de coupure anticipée
+    assert peu({s: {"iv": 0.2} for s in syms})

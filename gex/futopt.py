@@ -29,6 +29,8 @@ from __future__ import annotations
 
 import asyncio
 import json
+import math
+import time
 import logging
 from datetime import date, datetime, timedelta
 
@@ -97,6 +99,10 @@ MAX_DURATION_S = 90.0
 # marge, le coût d'une seconde de trop étant négligeable devant celui d'une
 # chaîne amputée (94 % de l'OI faisait 1 Md$ d'écart sur le GEX net).
 COMPLETION_GRACE_S = 5.0
+# Coupure anticipée d'un lot incomplet : au moins cette part des contrats avec
+# leur IV, et plus aucune nouvelle depuis COMPLETION_STALL_S (cf. _all_have_iv).
+COMPLETION_FRACTION = 0.75
+COMPLETION_STALL_S = 3.0
 
 _multiplier_cache: dict[str, float] = {}
 
@@ -334,7 +340,7 @@ async def _collect_one(streamer_symbols: list[str],
     return out
 
 
-def _all_have_iv(symbols: list[str]):
+def _all_have_iv(symbols: list[str], clock=time.monotonic):
     """Condition d'arrêt : l'IV a été reçue pour TOUS les symboles du lot.
 
     L'IV (événement Greeks) est le seul champ livré systématiquement sur
@@ -343,10 +349,27 @@ def _all_have_iv(symbols: list[str]):
     n'émettent rien) ni le volume (idem sans échange du jour), ce qui rendrait
     la condition indéclenchable.
     """
+    # Plus 100 % depuis le 02/12/2026 : une partie des strikes NDXP des deux
+    # échéances les plus proches (~10 % d'un lot, mesuré le 03/12) ne reçoit
+    # plus jamais d'IV. Exiger 100 % faisait aller chaque lot au plafond
+    # MAX_DURATION_S (90 s) : une chaîne SPX/NDX passait de ~20 s à ~6 min et
+    # le rafraîchissement des indices de 3 à ~18 min. Le délai de grâce qui suit
+    # rattrape les retardataires ; un contrat sans IV est écarté des calculs.
+    # Condition : TOUS les contrats ont leur IV, ou au moins COMPLETION_FRACTION
+    # d'entre eux et plus aucune IV nouvelle depuis COMPLETION_STALL_S.
     total = len(symbols)
+    need = math.ceil(total * COMPLETION_FRACTION)
+    state = {"n": -1, "since": clock()}
 
     def check(out: dict) -> bool:
-        return sum(1 for v in out.values() if "iv" in v) >= total
+        n = sum(1 for v in out.values() if "iv" in v)
+        if n >= total:
+            return True
+        now = clock()
+        if n != state["n"]:
+            state["n"], state["since"] = n, now
+            return False
+        return n >= need and now - state["since"] >= COMPLETION_STALL_S
 
     return check
 

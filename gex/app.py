@@ -4027,7 +4027,10 @@ def chain_state(symbol: str):
             s, ts = native.summary, native.last_feed_ts
         if s is not None and ts is not None:
             age = (datetime.now(ET).replace(tzinfo=None) - ts).total_seconds()
-            if 0 <= age < NATIVE_STALE_S:
+            # CBOE coupé (cf. config.Settings.cboe_enabled) : sa chaîne est figée
+            # au 19/11/2026, jamais un repli. Le natif reste servi même ancien
+            # (constaté le 03/12 : NDX servi aux niveaux liés avec la chaîne du 19/11).
+            if 0 <= age < NATIVE_STALE_S or not SETTINGS.cboe_enabled:
                 return livechain.view(scheduler_native_key(symbol), symbol, native,
                                       STATE.lock)
     st = STATE.get(symbol)

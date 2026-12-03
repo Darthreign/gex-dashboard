@@ -124,3 +124,23 @@ def test_vxn_servi_seulement_en_bougies_du_calcul_continu(tmp_path, monkeypatch)
     _, data = cashbars.session_parquet(d / "2026-11-27.parquet", lambda e: False)
     import io
     assert len(pd.read_parquet(io.BytesIO(data))) == 1          # le point de secours n'est pas servi
+
+
+def test_fenetre_de_connexion_ouverte_avant_9h30():
+    assert vxnlive.in_connect_window(datetime(2026, 12, 4, 9, 26, tzinfo=ET))
+    assert not vxnlive.in_session(datetime(2026, 12, 4, 9, 26, tzinfo=ET))
+    assert not vxnlive.in_connect_window(datetime(2026, 12, 4, 9, 20, tzinfo=ET))
+
+
+def test_cotations_figees_marche_ferme(monkeypatch):
+    live = vxnlive.VxnLive()
+    t = {"now": 1000.0}
+    monkeypatch.setattr(vxnlive.time, "time", lambda: t["now"])
+    live.ingest_quote({"eventSymbol": ".A", "bidPrice": 1.0, "askPrice": 1.2})
+    assert not live.quotes_live()            # premier envoi (snapshot) : pas un mouvement
+    live.ingest_quote({"eventSymbol": ".A", "bidPrice": 1.0, "askPrice": 1.2})
+    assert not live.quotes_live()            # même prix : toujours figé
+    live.ingest_quote({"eventSymbol": ".A", "bidPrice": 1.1, "askPrice": 1.2})
+    assert live.quotes_live()
+    t["now"] += vxnlive.QUOTES_STALE_S + 1
+    assert not live.quotes_live()

@@ -52,9 +52,20 @@ def test_repli_sur_cboe_si_natif_dormant(monkeypatch):
     """Une donnée délayée mais vivante vaut mieux qu'une donnée fraîche figée
     il y a une heure."""
     monkeypatch.setattr(gex_app, "credentials_present", lambda: True)
+    monkeypatch.setattr(gex_app.SETTINGS, "cboe_enabled", True)
     _seed("SPX", 7000.0)
     _seed("SPX_RT", 7400.0, age_s=gex_app.NATIVE_STALE_S + 60)
     assert gex_app.chain_state("SPX").summary.spot == 7000.0
+
+
+def test_cboe_coupe_le_natif_ancien_reste_servi(monkeypatch):
+    """CBOE coupé (20/11/2026) : sa chaîne est figée, jamais un repli. Le
+    03/12, NDX était servi aux niveaux liés avec la chaîne CBOE du 19/11."""
+    monkeypatch.setattr(gex_app, "credentials_present", lambda: True)
+    monkeypatch.setattr(gex_app.SETTINGS, "cboe_enabled", False)
+    _seed("SPX", 7000.0)
+    _seed("SPX_RT", 7400.0, age_s=gex_app.NATIVE_STALE_S + 60)
+    assert gex_app.chain_state("SPX").summary.spot == 7400.0
 
 
 def test_repli_sur_cboe_sans_compte(monkeypatch):

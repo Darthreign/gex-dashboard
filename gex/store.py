@@ -203,6 +203,29 @@ def append_prices(symbol: str, rows: list[dict], ts: datetime) -> Path:
     return path
 
 
+# Indices dont la chaîne vient aussi de dxFeed sous la clé `<SYMBOLE>_RT`
+# (cf. scheduler.native_index_key). Leur historique CBOE n'avance plus depuis
+# la coupure du 19/11/2026 : sans la clé native, la clôture de référence restait
+# figée à cette date et les murs étaient évalués à un prix périmé (QQQ à 646,7
+# pour un cours de 674 le 03/12/2026).
+NATIVE_SPOT_KEYS = {"SPX": "SPX_RT", "NDX": "NDX_RT", "SPY": "SPY_RT", "QQQ": "QQQ_RT"}
+
+
+def _spot_history(symbol: str) -> pd.DataFrame:
+    """Historique des relevés de spot de `symbol`, complété par celui de sa
+    chaîne native s'il en a une : le plus récent des deux l'emporte."""
+    h = load_history(symbol)
+    native = NATIVE_SPOT_KEYS.get(symbol)
+    if native is None:
+        return h
+    n = load_history(native)
+    if n.empty or "spot" not in n.columns:
+        return h
+    if h.empty or "spot" not in h.columns:
+        return n
+    return pd.concat([h[["timestamp", "spot"]], n[["timestamp", "spot"]]], ignore_index=True)
+
+
 def previous_close_spot(symbol: str, day: str | None = None) -> float | None:
     """Spot de clôture de la séance précédant `day`.
 
@@ -212,7 +235,7 @@ def previous_close_spot(symbol: str, day: str | None = None) -> float | None:
     (cf. metrics.gex_at_spot).
     """
     day = day or datetime.now().strftime("%Y-%m-%d")
-    h = load_history(symbol)
+    h = _spot_history(symbol)
     if h.empty or "spot" not in h.columns:
         return None
     ts = pd.to_datetime(h["timestamp"])
@@ -266,7 +289,7 @@ def last_session_spot(symbol: str) -> float | None:
     de New York. Le relevé de 16h00 (`session_close`, NQ/ES) l'emporte s'il est
     plus récent que le dernier point d'historique en séance."""
     close = session_close(symbol)
-    h = load_history(symbol)
+    h = _spot_history(symbol)
     if h.empty or "spot" not in h.columns:
         return close[1] if close else None
     ts = pd.to_datetime(h["timestamp"])
