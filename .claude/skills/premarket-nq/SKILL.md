@@ -50,7 +50,8 @@ combien des 32 constituants suivis (SMH, NVDA, AVGO, AMD, MU, TSM, AAPL, MSFT,
 AMZN, META, GOOGL, TSLA, COST, NFLX, PEP, ADBE, CSCO, AMAT, QCOM, TXN, INTU,
 ADP, BKNG, GILD, VRTX, AMGN, PANW, ISRG, CMCSA, HON, TMUS, LIN — top 30
 Nasdaq-100 par capitalisation, ajouté le 2026-09-30) sont en hausse vs leur
-clôture de la veille, avec les extrêmes. Ce n'est PAS du breadth de marché —
+clôture de la veille (dernière bougie à 16h00 New York ou avant, cf.
+« Horodatage des fichiers de prix »), avec les extrêmes. Ce n'est PAS du breadth de marché —
 32 valeurs, pas 3 000 — et tu dois le présenter comme tel. Mais pour un
 scalpeur NQ, « les mégacaps confirment-elles ? » pese plus lourd que
 l'advance/decline du NYSE. Avec 32 noms, ne les liste pas tous dans le brief —
@@ -87,8 +88,8 @@ continue avec ce que tu as :
 - `/api/v1/vix` — VIX et son grade
 - `/api/v1/vxn` — VXN (vol implicite du Nasdaq-100, la plus pertinente pour le
   NQ). `source` dit ce qui est servi : `calc` = **recalculé** en séance à partir
-  des options NDX (toutes les 15 min, 9h30-16h ET, non officiel mais validé à
-  ±0,3 pt de la clôture CBOE) ; `officiel` = dernière **clôture publiée par le
+  des options NDX (en continu, bougies 1 min, 9h30-16h15 ET, non officiel ;
+  ~1 pt d'écart avec la clôture CBOE mesuré le 27/11/2026) ; `officiel` = dernière **clôture publiée par le
   CBOE**. Mode `matin` : cite la clôture officielle de la veille (`officiel`).
   Modes `prebrief`/`ajustement` : cite la valeur recalculée si elle date du
   jour, avec `variation_vs_cloture`. Écris toujours laquelle des deux tu cites
@@ -101,7 +102,8 @@ continue avec ce que tu as :
 du jour). ⚠️ PAS `/summary` — ces 5 axes n'ont pas de chaîne d'options
 (`role="context"` dans `gex/config.py`), `/summary` renvoie systématiquement
 404 pour eux (confirmé le 2026-09-23). Repli si l'endpoint ne répond pas : les
-bougies 1 min dans `D:/Gex/data/prices/<cle>/<jour>.parquet`.
+bougies 1 min dans `D:/Gex/data/prices/<cle>/<jour>.parquet` — en **heure de
+New York**, cf. « Horodatage des fichiers de prix ».
 
 **MCP `gex-data`** : `get_market_context`, `get_gex_summary`, `get_gex_by_strike`,
 `get_flow_delta`, `get_history`.
@@ -135,9 +137,11 @@ autorisé via `permissions.additionalDirectories` dans `.claude/settings.local.j
 - `us_market_holidays.json` — vérifie toujours si le jour est férié ou une
   demi-séance.
 
-**Ticks NQ** (`D:/Gex/data/ticks/NQ/<jour>.parquet`, colonnes `ts` epoch UTC,
-`price`, `volume`, `bid`, `ask`, `side`) — pour le range overnight et la
-volatilité réalisée. Trie **toujours** avec `kind="stable"`.
+**Ticks NQ et ES** (`D:/Gex/data/ticks/NQ/<jour>.parquet`, idem `ES`, colonnes
+`ts` epoch UTC, `price`, `volume`, `bid`, `ask`, `side`) — **seule source** du
+range overnight, de la clôture de la veille et de la volatilité réalisée des
+futures. Trie **toujours** avec `kind="stable"`. Un fichier = une séance CME :
+`<jour>` commence à 00:00 Paris (18:00 ET la veille) et finit à 23:00 Paris.
 
 ## Conversions horaires
 
@@ -148,6 +152,52 @@ calendriers sont en heure de New York : convertis-les explicitement, avec le
 octobre) : l'open US tombe alors à 14h30 Paris, pas 15h30. PowerShell :
 `[System.TimeZoneInfo]::ConvertTime([datetime]'AAAA-MM-JJ HH:mm', [System.TimeZoneInfo]::FindSystemTimeZoneById('Eastern Standard Time'), [System.TimeZoneInfo]::FindSystemTimeZoneById('Romance Standard Time'))`.
 La séance CME va de 18:00 ET à 16:59 ET (00:00 → 23:00 Paris en temps normal).
+
+### Horodatage des fichiers de prix — piège du 04/12/2026
+
+> ⚠️ Le brief `matin` du 04/12/2026 a annoncé une séance calme (« ouverture
+> 27 087 », range 194 pts) alors que le NQ avait perdu ~600 pts depuis minuit
+> (range réel 806 pts). Il avait lu `data/prices/NQ/` comme si les heures
+> étaient celles de Paris.
+
+- **`data/prices/<cle>/<jour>.parquet`** : `<jour>` est la **date de New
+  York**, et `timestamp` est une heure de **New York sans fuseau**. Le fichier
+  du jour commence donc à 00:00 ET = **06:00 Paris** ; sa dernière bougie de la
+  veille (23:59 ET) tombe à 05:59 Paris. **Ne t'en sers JAMAIS pour
+  l'overnight des futures ni pour leur clôture de la veille.**
+- **`data/ticks/<NQ|ES>/<jour>.parquet`** : `ts` en UTC ; un fichier = une
+  séance CME, ouverte à 00:00 Paris. C'est la source de l'overnight.
+
+Recette (Python, à adapter) pour l'overnight depuis 00:00 Paris :
+
+```python
+import pandas as pd
+def overnight(sym, jour, veille, jusqua):          # jusqua : 'AAAA-MM-JJ HH:MM' Paris
+    t = pd.read_parquet(f"D:/Gex/data/ticks/{sym}/{jour}.parquet", columns=["ts", "price"])
+    t = t.sort_values("ts", kind="stable")
+    ts = pd.to_datetime(t["ts"], unit="s", utc=True) if t["ts"].dtype.kind != "M" else t["ts"]
+    t = t.assign(paris=ts.dt.tz_convert("Europe/Paris"))
+    t = t[t["paris"] <= pd.Timestamp(jusqua, tz="Europe/Paris")]
+    v = pd.read_parquet(f"D:/Gex/data/ticks/{sym}/{veille}.parquet", columns=["ts", "price"])
+    cloture = float(v.sort_values("ts", kind="stable")["price"].iloc[-1])   # 23:00 Paris
+    hi, lo = t.loc[t["price"].idxmax()], t.loc[t["price"].idxmin()]
+    return dict(cloture_veille=cloture, ouverture=float(t["price"].iloc[0]),
+                haut=float(hi.price), heure_haut=hi.paris.strftime("%H:%M"),
+                bas=float(lo.price), heure_bas=lo.paris.strftime("%H:%M"),
+                dernier=float(t["price"].iloc[-1]))
+```
+
+`<veille>` est la séance CME précédente (le vendredi pour un lundi).
+**Contrôle obligatoire** avant d'écrire : l'ouverture overnight doit être à
+quelques points de la clôture de la veille (sauf gap de réouverture du
+dimanche), et le premier tick du fichier doit dater de 00:00 Paris. Si ce
+n'est pas le cas, tu lis la mauvaise source : écris « overnight non
+disponible » plutôt qu'un chiffre faux. Donne **toujours l'heure de Paris du
+plus haut et du plus bas** : un mouvement de nuit qui manque saute alors aux yeux.
+
+Pour un sous-jacent cash (QQQ, SPX, constituants) : la clôture de la veille est
+la dernière bougie de `data/prices/<cle>/<veille NY>.parquet` à **16:00 ET ou
+avant** ; les bougies d'après 16:00 sont de l'after-hours.
 
 Les créneaux de publication des modes `prebrief`, `ajustement` et
 `ajustement2` sont fixés en **heure de New York** (9h15, 9h45, 10h15-10h45
@@ -171,17 +221,19 @@ américain dort, seuls les futures et les chaînes natives tournent.
 > ne dois JAMAIS présenter cela comme un positionnement nouveau des dealers.
 > « Les dealers se sont repositionnés » serait faux.
 >
-> Note aussi que la boucle CBOE est à l'arrêt la nuit (`market_hours_only`) : si
-> un symbole n'a pas de chaîne native `_RT`, sa donnée est périmée — marque-la
-> `stale — contexte uniquement`.
+> La source CBOE est coupée depuis le 20/11/2026 : seules les chaînes natives
+> dxFeed (SPX, NDX, SPY, QQQ, NQ, ES) sont à jour. Une donnée qui n'en vient pas
+> est périmée — marque-la `stale — contexte uniquement`.
 
 1. **Le plan en 20 secondes** — 3 à 5 phrases : ce qui attend la journée.
 2. **Calendrier du jour** — le cœur de ce brief : tu as ~6 h d'avance sur les
    chiffres de 14h30. Heure de Paris, événement, effet possible sur la
    volatilité. Vérifie aussi jour férié / demi-séance.
 3. **Earnings du jour** — s'il y en a parmi les mégacaps suivies.
-4. **Parcours overnight** — range depuis 00:00 Paris, position vs clôture de la
-   veille, murs franchis, position vs Gamma Flip.
+4. **Parcours overnight** — range depuis 00:00 Paris **calculé sur les ticks**
+   (cf. « Horodatage des fichiers de prix »), avec l'heure de Paris du plus
+   haut et du plus bas, position vs clôture de la veille (23:00 Paris), murs
+   franchis, position vs Gamma Flip.
 5. **Positionnement (photo d'hier soir)** — par famille, en rappelant sa date.
 6. **Taux et intermarket** — ZT/ZN (inversion prix/rendement), CL, GC, 6E.
 7. **Plan de vigilance** — 3 à 5 conditions concrètes à surveiller d'ici
@@ -198,11 +250,13 @@ maximum**, lisible en 90 secondes sur mobile.
    NDX/QQQ/NQ). Rappelle que gamma positif tend à comprimer et gamma négatif à
    amplifier, **sans jamais présenter ces relations comme déterministes**.
 3. **Carte NQ** — Gamma Flip, HVL, Call Wall, Put Support, murs, range
-   overnight, clôture de la veille. Classe en `ZONE MAJEURE` /
+   overnight et clôture de la veille **calculés sur les ticks** (cf.
+   « Horodatage des fichiers de prix »). Classe en `ZONE MAJEURE` /
    `ZONE SECONDAIRE` / `AIMANT`. Une zone n'est **jamais** un ordre.
-4. **Leadership NQ vs ES** — qui mène sur la nuit, y a-t-il divergence.
+4. **Leadership NQ vs ES** — qui mène sur la nuit (variations en % depuis la
+   clôture de 23:00 Paris, sur les ticks des deux), y a-t-il divergence.
 5. **Volatilité** — VIX et son grade ; volatilité réalisée overnight si tu la
-   calcules. Précise que le VIX est un implicite **S&P 30 jours** : il ne dit
+   calcules (sur les ticks depuis 00:00 Paris, jamais sur `data/prices`). Précise que le VIX est un implicite **S&P 30 jours** : il ne dit
    rien de l'intraday Nasdaq. **Lecture pour le scalping contrarien** : VIX
    élevé = plus d'allers-retours = **favorable** au contrarien ; VIX bas = marché
    calme, donc mouvement directionnel possible = **prudence** pour le contrarien
@@ -267,7 +321,8 @@ court que l'ajustement standard : une réaction ciblée à UN événement, pas u
    si la comparaison éclaire), qualifiés simplement (au-dessus / en ligne /
    en dessous des attentes) — sans interprétation au-delà de ce constat.
 2. **Réaction du marché** — mouvement NQ/ES depuis `ajustement.md`, en points
-   ET en %.
+   ET en % (prix sur les ticks ; heure de Paris = `ts` UTC converti, jamais
+   l'heure brute de `data/prices`).
 3. **Le régime a-t-il changé** depuis le point précédent ?
 4. **⚠️ PRÉCAUTION TRADING.**
 
