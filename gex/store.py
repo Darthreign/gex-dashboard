@@ -239,7 +239,14 @@ def previous_close_spot(symbol: str, day: str | None = None) -> float | None:
     if h.empty or "spot" not in h.columns:
         return None
     ts = pd.to_datetime(h["timestamp"])
-    prev = h[ts.dt.strftime("%Y-%m-%d") < day].sort_values("timestamp")
+    keep = ts.dt.strftime("%Y-%m-%d") < day
+    if symbol in NATIVE_SPOT_KEYS:
+        # La chaîne native est relevée jour et nuit : sans ce filtre, la
+        # « clôture » était le dernier relevé de la nuit (QQQ à 659,35 à 23h58
+        # le 03/12 pour une clôture à 671,9).
+        minute = ts.dt.hour * 60 + ts.dt.minute
+        keep &= (minute >= SESSION_SPOT_MIN[0]) & (minute <= SESSION_SPOT_MIN[1])
+    prev = h[keep].sort_values("timestamp", kind="stable")
     return float(prev["spot"].iloc[-1]) if not prev.empty else None
 
 

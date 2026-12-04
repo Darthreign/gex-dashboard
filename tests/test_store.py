@@ -7,6 +7,7 @@ def test_cloture_de_reference_lue_aussi_sur_la_chaine_native(tmp_path, monkeypat
     from gex import store
     rows = [{"timestamp": pd.Timestamp("2026-11-19 16:00"), "symbol": "QQQ", "spot": 646.7},
             {"timestamp": pd.Timestamp("2026-12-02 15:59"), "symbol": "QQQ_RT", "spot": 670.8},
+            {"timestamp": pd.Timestamp("2026-12-02 23:58"), "symbol": "QQQ_RT", "spot": 659.35},
             {"timestamp": pd.Timestamp("2026-12-03 12:00"), "symbol": "QQQ_RT", "spot": 674.3}]
     monkeypatch.setattr(store, "load_history",
                         lambda s=None: pd.DataFrame([r for r in rows if r["symbol"] == s]))
