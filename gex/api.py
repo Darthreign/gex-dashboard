@@ -515,6 +515,23 @@ def register_api(app) -> None:
         if spot is None:
             return jsonify({"error": "indisponible (pas de cotation aujourd'hui)"}), 404
         out = {"symbol": symbol, "spot": round(float(spot), 4), "live": live is not None}
+        # Futures capturés en ticks : référence = séance CME (00:00 Paris) et
+        # clôture de la séance précédente (23:00 Paris), pas minuit New York.
+        ref = None if request.args.get("date") else store.session_reference(
+            symbol, datetime.now(ET))
+        if ref is not None:
+            open_ = ref["open"]
+            out["reference"] = "seance_cme"
+            out["session"] = ref["session"]
+            out["open_time"] = datetime.fromtimestamp(ref["open_ts"], ET).isoformat()
+            if "prev_close" in ref:
+                pc = ref["prev_close"]
+                out["prev_close"] = round(pc, 4)
+                out["prev_close_time"] = datetime.fromtimestamp(ref["prev_close_ts"], ET).isoformat()
+                out["change_vs_prev_close"] = round(float(spot) - pc, 4)
+                out["change_pct_vs_prev_close"] = round((float(spot) - pc) / pc * 100, 3) if pc else None
+        elif open_ is not None:
+            out["reference"] = "jour_new_york"     # première bougie après 00:00 ET
         if open_ is not None:
             out["open"] = round(open_, 4)
             out["change"] = round(float(spot) - open_, 4)

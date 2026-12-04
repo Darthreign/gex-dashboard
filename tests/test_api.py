@@ -337,3 +337,54 @@ def test_levels_expose_le_notionnel_de_l_open_interest():
     assert body["notional_total"] == pytest.approx(3_000_000.0)
     assert body["notional_calls_total"] + body["notional_puts_total"] == body["notional_total"]
     assert "gex_gross" in mur                      # champs ajoutés, rien de retiré
+
+
+def test_spot_futures_reference_seance_cme(tmp_path, monkeypatch):
+    """Futures : ouverture = premier tick de la séance CME (00:00 Paris), plus
+    la clôture de la séance précédente (dernier tick, 23:00 Paris). Régression
+    du 04/12/2026 : l'« open » était la bougie de 00:00 New York (06:00 Paris)
+    et les briefs annonçaient des variations fausses."""
+    from datetime import datetime as dt, timezone
+    from gex import rtquote, store
+    from gex.config import SETTINGS
+
+    monkeypatch.setattr(SETTINGS, "data_dir", tmp_path)
+    store._SESSION_REF.clear()
+    d = tmp_path / "ticks" / "NQ"
+    d.mkdir(parents=True)
+    ep = lambda *a: dt(*a, tzinfo=timezone.utc).timestamp()  # noqa: E731
+    pd.DataFrame({"ts": [ep(2026, 12, 2, 23, 0), ep(2026, 12, 3, 21, 59), ep(2026, 12, 3, 21, 59)],
+                  "price": [27500.0, 27650.0, 27655.75]}).to_parquet(d / "2026-12-03.parquet")
+    pd.DataFrame({"ts": [ep(2026, 12, 3, 23, 0), ep(2026, 12, 3, 23, 0), ep(2026, 12, 4, 5, 0)],
+                  "price": [27676.5, 27677.0, 27100.0]}).to_parquet(d / "2026-12-04.parquet")
+    monkeypatch.setattr(rtquote, "credentials_present", lambda: True)
+    monkeypatch.setattr(rtquote.QUOTES, "price", lambda sym: 27051.25)
+    monkeypatch.setattr(store, "load_prices", lambda sym, day: pd.DataFrame(
+        {"open": [27087.25], "close": [27051.25]}))
+
+    class _Now(dt):
+        @classmethod
+        def now(cls, tz=None):
+            return dt(2026, 12, 4, 7, 19, tzinfo=timezone.utc).astimezone(tz)
+    from gex import api
+    monkeypatch.setattr(api, "datetime", _Now)
+
+    body = _client().get("/api/v1/NQ/spot").get_json()
+    assert body["reference"] == "seance_cme" and body["session"] == "2026-12-04"
+    assert body["open"] == 27676.5 and body["prev_close"] == 27655.75
+    assert body["change"] == pytest.approx(-625.25)
+    assert body["change_vs_prev_close"] == pytest.approx(-604.5)
+    assert body["change_pct_vs_prev_close"] == pytest.approx(-2.186, abs=1e-3)
+    assert body["open_time"].startswith("2026-12-03T18:00")
+
+
+def test_spot_sans_ticks_garde_le_jour_new_york(monkeypatch, tmp_path):
+    from gex import rtquote, store
+    from gex.config import SETTINGS
+
+    monkeypatch.setattr(SETTINGS, "data_dir", tmp_path)
+    monkeypatch.setattr(rtquote, "credentials_present", lambda: False)
+    monkeypatch.setattr(store, "load_prices", lambda sym, day: pd.DataFrame(
+        {"open": [80.0], "close": [80.5]}))
+    body = _client().get("/api/v1/ZT/spot").get_json()
+    assert body["reference"] == "jour_new_york" and "prev_close" not in body

@@ -389,6 +389,62 @@ def tick_days(symbol: str) -> list[str]:
     return sorted(p.stem for p in root.glob("*.parquet"))
 
 
+_SESSION_REF: dict[tuple[str, str], tuple] = {}
+
+
+def _edge_tick(symbol: str, day: str, last: bool):
+    """(prix, epoch s) du premier ou du dernier tick d'un fichier de séance,
+    tri stable (271 prints par milliseconde possibles, cf. ticks dxFeed)."""
+    df = load_ticks(symbol, day)
+    if df.empty or "price" not in df:
+        return None
+    df = df[["ts", "price"]].sort_values("ts", kind="stable")
+    row = df.iloc[-1] if last else df.iloc[0]
+    ts = row["ts"]
+    ts = ts.timestamp() if hasattr(ts, "timestamp") else float(ts)
+    return float(row["price"]), ts
+
+
+def session_reference(symbol: str, now: datetime) -> dict | None:
+    """Ouverture de la séance CME en cours et clôture de la séance précédente,
+    lues sur les ticks. Un fichier `ticks/<sym>/<jour>.parquet` = une séance
+    (ouverte à 18:00 ET la veille = 00:00 Paris, cf. scheduler : date ET + 6 h).
+
+    Remplace, pour les futures, la « première bougie du jour de New York »
+    (00:00 ET = 06:00 Paris) qui faisait disparaître les six premières heures
+    de la séance — cause des variations fausses des briefs des 03 et 04/12/2026.
+    `now` doit porter un fuseau. None si le symbole n'a pas de ticks."""
+    from datetime import timedelta
+    from zoneinfo import ZoneInfo
+    days = tick_days(symbol)
+    if not days:
+        return None
+    current = (now.astimezone(ZoneInfo("America/New_York")) + timedelta(hours=6)).strftime("%Y-%m-%d")
+    past = [d for d in days if d <= current]
+    if not past:
+        return None
+    day = past[-1]
+    prev = past[-2] if len(past) > 1 else None
+    out = {"session": day}
+    key = (symbol, day)
+    if key not in _SESSION_REF:
+        first = _edge_tick(symbol, day, last=False)
+        if first is None:
+            return None
+        _SESSION_REF[key] = first            # l'ouverture ne bouge plus une fois écrite
+    out["open"], out["open_ts"] = _SESSION_REF[key]
+    if prev:
+        pkey = (symbol, prev, "close")
+        if pkey not in _SESSION_REF:
+            last = _edge_tick(symbol, prev, last=True)
+            if last is not None:
+                _SESSION_REF[pkey] = last
+        if pkey in _SESSION_REF:
+            out["prev_session"] = prev
+            out["prev_close"], out["prev_close_ts"] = _SESSION_REF[pkey]
+    return out
+
+
 def append_tape(symbol: str, rows: list[dict], ts: datetime) -> Path:
     """Ajoute des barres d'order flow signé (1 min) au fichier du jour.
 

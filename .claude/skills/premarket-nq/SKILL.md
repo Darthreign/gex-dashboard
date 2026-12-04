@@ -98,8 +98,12 @@ continue avec ce que tu as :
 - `/api/v1/NQ/summary`, `/api/v1/NQ/strikes`, `/api/v1/NQ/regime`
 
 **Taux et intermarket** — spots temps réel via le flux courtier, clés `ZT`,
-`ZN`, `CL`, `GC`, `6E` : `/api/v1/<cle>/spot` (spot + variation vs l'ouverture
-du jour). ⚠️ PAS `/summary` — ces 5 axes n'ont pas de chaîne d'options
+`ZN`, `CL`, `GC`, `6E` : `/api/v1/<cle>/spot` (spot + variation). Lis le
+champ `reference` : `seance_cme` = variation depuis l'ouverture de la séance
+CME (00:00 Paris), avec en plus `prev_close` / `change_pct_vs_prev_close`
+(clôture 23:00 Paris de la séance précédente) — c'est le cas de CL, GC, NQ, ES ;
+`jour_new_york` = variation depuis 00:00 ET (**06:00 Paris**), écris alors
+« depuis 06h00 Paris », jamais « depuis l'ouverture ». ⚠️ PAS `/summary` — ces 5 axes n'ont pas de chaîne d'options
 (`role="context"` dans `gex/config.py`), `/summary` renvoie systématiquement
 404 pour eux (confirmé le 2026-09-23). Repli si l'endpoint ne répond pas : les
 bougies 1 min dans `D:/Gex/data/prices/<cle>/<jour>.parquet` — en **heure de
@@ -167,6 +171,13 @@ La séance CME va de 18:00 ET à 16:59 ET (00:00 → 23:00 Paris en temps normal
   l'overnight des futures ni pour leur clôture de la veille.**
 - **`data/ticks/<NQ|ES>/<jour>.parquet`** : `ts` en UTC ; un fichier = une
   séance CME, ouverte à 00:00 Paris. C'est la source de l'overnight.
+- **`/api/v1/<cle>/spot`** : avant le 04/12/2026 après-midi, son `open` /
+  `change_pct` partaient de 00:00 ET (06:00 Paris) — c'est ce qui a faussé
+  le prebrief et l'ajustement du 03/12 (« NQ −1,08 %, mène la baisse » alors
+  qu'il faisait −0,32 % contre −0,57 % pour l'ES). Vérifie `reference` :
+  sans `seance_cme`, ne cite pas ce chiffre comme une variation de séance.
+  Les variations NQ/ES (leadership, carte, ajustement, ajustement2) se
+  calculent sur les ticks ; `/spot` sert de contrôle croisé.
 
 Recette (Python, à adapter) pour l'overnight depuis 00:00 Paris :
 
