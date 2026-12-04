@@ -15,6 +15,10 @@ dans l'application : https://<hôte>/api/v1
     GET {base}/ticks/flow/{SYMBOLE}/{AAAA-MM-JJ}.parquet
     GET {base}/ticks/bars/{SYMBOLE}/days        (bougies 1 min cash, cf. gex/cashbars.py)
     GET {base}/ticks/bars/{SYMBOLE}/{AAAA-MM-JJ}.parquet
+    GET {base}/ticks/stream?vannacharm=QQQ,SPX  (carte vanna/charm en direct, `vannacharm:<SYMBOLE>`)
+    GET {base}/ticks/vannacharm/{SYMBOLE}/days
+    GET {base}/ticks/vannacharm/{SYMBOLE}/{AAAA-MM-JJ}.parquet   (une carte par snapshot de chaîne)
+    GET {base}/ticks/vannacharm/{SYMBOLE}/projection.parquet?step=5   (maintenant -> 16:00 ET)
 
 Sécurité : jeton `Authorization: Bearer` obligatoire (variable GEX_TICKS_TOKEN).
 Sans cette variable (ni GEX_TICKS_SECRET), tout est refusé : les routes restent inertes
@@ -374,17 +378,19 @@ def _matches(etag: str) -> bool:
 
 
 def stream_channels(products: str | None, cash: str | None, linked: str | None = None,
-                    quotes: str | None = None, flow: str | None = None) -> dict:
+                    quotes: str | None = None, flow: str | None = None,
+                    vannacharm: str | None = None) -> dict:
     """Canaux d'un flux : niveaux et profil des `products`, bougies des `cash`,
     meilleur bid / ask et dernière transaction des `quotes` (`quote:NQ`...).
     Sans `products`, NQ et ES par défaut, sauf si `cash` ou `quotes` est demandé seul.
     `linked=1` ajoute les niveaux des sous-jacents cash liés (`levels:NQ:QQQ`...),
     `linked=full` y ajoute la grille de tous leurs strikes (`strikes:NQ:QQQ`...)."""
-    from . import app, cashbars, flowfeed, livequote
-    alone = products is None and (cash is not None or quotes is not None or flow is not None)
+    from . import app, cashbars, flowfeed, livequote, vannacharm as vc
+    alone = products is None and (cash is not None or quotes is not None or flow is not None
+                                  or vannacharm is not None)
     chs = {} if alone else app.scalp_feed_channels(products)
     chs = {**chs, **cashbars.feed_channels(cash), **livequote.feed_channels(quotes),
-           **flowfeed.feed_channels(flow)}
+           **flowfeed.feed_channels(flow), **vc.feed_channels(vannacharm)}
     if linked in ("1", "full"):
         chs.update(app.scalp_linked_channels(products, cash, full=linked == "full"))
     return chs
@@ -404,7 +410,7 @@ def register_ticks_api(server: Flask) -> None:
             return Response(status=refusal[0], headers=refusal[1])
         chs = stream_channels(request.args.get("products"), request.args.get("cash"),
                               request.args.get("linked"), request.args.get("quotes"),
-                              request.args.get("flow"))
+                              request.args.get("flow"), request.args.get("vannacharm"))
         if not chs:
             slot.release()
             return Response(status=404)
@@ -454,6 +460,36 @@ def register_ticks_api(server: Flask) -> None:
         if data is None:
             return Response(status=404)
         # La journée en cours change à chaque minute : jamais de cache ni d'ETag.
+        return Response(data, mimetype="application/octet-stream",
+                        headers={"Cache-Control": "no-store"})
+
+    @_route(server, "/api/v1/ticks/vannacharm/<symbol>/days")
+    def _vannacharm_days(symbol):
+        from . import vannacharm
+        days = vannacharm.available_days(symbol)
+        return jsonify({"days": days}) if days else Response(status=404)
+
+    @_route(server, "/api/v1/ticks/vannacharm/<symbol>/projection.parquet")
+    def _vannacharm_projection(symbol):
+        from . import vannacharm
+        try:
+            step = int(request.args.get("step", vannacharm.PROJECTION_STEP_MIN))
+        except ValueError:
+            return Response(status=400)
+        if step not in vannacharm.PROJECTION_STEPS:
+            return Response(status=400)
+        data = vannacharm.projection_parquet(symbol, step_min=step)
+        if data is None:
+            return Response(status=404)
+        return Response(data, mimetype="application/octet-stream",
+                        headers={"Cache-Control": "no-store"})
+
+    @_route(server, "/api/v1/ticks/vannacharm/<symbol>/<day>.parquet")
+    def _vannacharm_file(symbol, day):
+        from . import vannacharm
+        data = vannacharm.session_parquet(symbol, day) if DAY_RE.match(day) else None
+        if data is None:
+            return Response(status=404)
         return Response(data, mimetype="application/octet-stream",
                         headers={"Cache-Control": "no-store"})
 

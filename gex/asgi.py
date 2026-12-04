@@ -93,7 +93,8 @@ async def ticks_stream(request):
                                    request.query_params.get("cash"),
                                    request.query_params.get("linked"),
                                    request.query_params.get("quotes"),
-                                   request.query_params.get("flow"))
+                                   request.query_params.get("flow"),
+                                   request.query_params.get("vannacharm"))
     if not chs:
         slot.release()
         return Response(status_code=404)
