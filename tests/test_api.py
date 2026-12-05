@@ -443,3 +443,8 @@ def test_spot_etf_le_week_end_vise_la_seance_de_lundi(tmp_path, monkeypatch):
     monkeypatch.setattr(api, "datetime", _Now)
     r = _client().get("/api/v1/QQQ/spot")
     assert r.status_code == 404            # séance de lundi pas encore ouverte, rien à coter
+    pd.DataFrame([row("2026-12-05 13:44", 647.56)]).to_parquet(d / "2026-12-05.parquet")
+    monkeypatch.setattr(rtquote, "credentials_present", lambda: True)
+    monkeypatch.setattr(rtquote.QUOTES, "price", lambda sym: 647.56)
+    body = _client().get("/api/v1/QQQ/spot").get_json()
+    assert body["session"] == "2026-12-07" and body["prev_close"] == 654.785   # pas le samedi

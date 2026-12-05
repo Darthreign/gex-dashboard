@@ -162,6 +162,8 @@ def _session_context(symbol: str, day: str, rev_threshold: float | None = None) 
     probe = d
     for _ in range(20):
         probe -= timedelta(days=1)
+        if equity and probe.weekday() >= 5:
+            continue                      # cotes figées du week-end : pas une séance
         prior = store.load_session_prices(symbol, probe.isoformat())
         if prior is None or prior.empty:
             continue

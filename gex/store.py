@@ -393,6 +393,8 @@ def previous_regular_close(symbol: str, day: str, lookback: int = 10):
     """Clôture officielle de la dernière séance antérieure à `day` qui en a une."""
     d = pd.Timestamp(day)
     for i in range(1, lookback + 1):
+        if (d - pd.Timedelta(days=i)).weekday() >= 5:
+            continue          # le week-end, la capture écrit des cotes figées : jamais une clôture
         prev = (d - pd.Timedelta(days=i)).strftime("%Y-%m-%d")
         hit = regular_close(load_session_prices(symbol, prev))
         if hit:
