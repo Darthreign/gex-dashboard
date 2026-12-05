@@ -24,9 +24,10 @@ from datetime import time as dt_time
 import pandas as pd
 from flask import Flask, jsonify, request
 
-from . import metrics
+from . import broadcast, metrics
 from .metrics import ET, EXPIRY_BUCKETS
 from .scheduler import STATE
+from .ticksapi import register_ticks_api
 
 
 def _futures_last_price(symbol: str) -> float | None:
@@ -44,14 +45,42 @@ def _futures_last_price(symbol: str) -> float | None:
     from .rtquote import QUOTES, credentials_present
 
     px = None
-    if remote_url():
-        px = flowtape.TAPE.last_price(symbol)
+    # en mode séparé, TAPE est un RemoteTape (cf. gex/run.py) ; sinon, ou
+    # tant qu'il n'est pas installé, la capture locale fait foi
+    remote_last = getattr(flowtape.TAPE, "last_price", None)
+    if remote_url() and remote_last is not None:
+        px = remote_last(symbol)
     else:
         from .tickcapture import CAPTURE
         px = CAPTURE.last_price(symbol)
     if px is None and credentials_present():
         px = QUOTES.last(symbol)
     return px
+
+
+def price_channel(symbol: str) -> broadcast.Channel:
+    """Canal du flux /stream (dernier prix NQ/ES), partagé par les serveurs
+    WSGI et asynchrone (cf. gex/asgi.py)."""
+    from . import scalp
+    # UN producteur par symbole (canal partagé, cf. gex/broadcast.py) : le
+    # prix est lu ~10 fois/s une seule fois, quel que soit le nombre
+    # d'onglets, et poussé à chaque changement. Le keepalive (15 s) garde
+    # la détection rapide des connexions mortes.
+    def factory():
+        last = {"v": None}
+
+        def produce():
+            px = _futures_last_price(symbol)
+            if px is None:
+                return None
+            rounded = scalp.round_to_tick(symbol, float(px))
+            if rounded == last["v"]:
+                return None
+            last["v"] = rounded
+            return f"data: {rounded}\n\n"
+        return produce
+
+    return broadcast.channel(("price", symbol), factory, 0.1)
 
 
 def _summary_dict(symbol: str, s) -> dict:
@@ -116,7 +145,8 @@ def _session_context(symbol: str, day: str, rev_threshold: float | None = None) 
 
     from . import store
 
-    bars = store.load_prices(symbol, day)
+    equity = store.is_equity(symbol)
+    bars = store.load_session_prices(symbol, day)
     d = _date.fromisoformat(day)
     out = {"symbol": symbol, "date": day, "weekday": d.weekday(), "available": False}
     if bars is None or bars.empty:
@@ -132,11 +162,17 @@ def _session_context(symbol: str, day: str, rev_threshold: float | None = None) 
     probe = d
     for _ in range(20):
         probe -= timedelta(days=1)
-        prior = store.load_prices(symbol, probe.isoformat())
+        if equity and probe.weekday() >= 5:
+            continue                      # cotes figées du week-end : pas une séance
+        prior = store.load_session_prices(symbol, probe.isoformat())
         if prior is None or prior.empty:
             continue
         if prev_close is None:
-            prev_close = float(prior.sort_values("timestamp")["close"].iloc[-1])
+            # actions / ETF : clôture officielle de 16:00, pas la fin de l'after-hours
+            reg = store.regular_close(prior) if equity else None
+            if equity and reg is None:
+                continue
+            prev_close = reg[0] if reg else float(prior.sort_values("timestamp")["close"].iloc[-1])
         ranges.append(float(prior["high"].max() - prior["low"].min()))
         if len(ranges) >= 14:
             break
@@ -248,6 +284,7 @@ def register_api(app) -> None:
     instance Flask — pratique pour les tests, qui n'ont pas besoin de monter
     tout le dashboard."""
     server: Flask = app.server if hasattr(app, "server") else app
+    register_ticks_api(server)
 
     @server.after_request
     def _cors(resp):
@@ -284,24 +321,43 @@ def register_api(app) -> None:
         # Source UNIQUE des niveaux (cf. metrics.compute_levels) : mêmes murs que
         # le dashboard. structural_spot = clôture veille (magnitude), live_spot =
         # spot courant en séance (côté). `?bucket=` fixe le périmètre d'échéances.
-        from .app import market_is_open, ref_spot as _ref_spot
+        from .app import ref_spot as _ref_spot, side_spot as _side_spot
         bucket = request.args.get("bucket", "0DTE")
         if bucket not in EXPIRY_BUCKETS:
             bucket = "0DTE"
         structural = _ref_spot(symbol, s.spot)
-        live = s.spot if market_is_open() else structural
+        live = _side_spot(symbol, s.spot)
         res = metrics.compute_levels(df, structural, live, bucket=bucket)
         levels, keys = res["levels"], res["keys"]
+        # Notionnel de l'open interest RÉEL du périmètre : pour "Pondéré", les
+        # poids d'échéance servent aux expositions, pas à mesurer une taille.
+        perimetre = df if bucket == "Pondéré" else metrics.select_bucket(
+            df, bucket, datetime.now(ET).date())
+        notio = metrics.notional_by_strike(perimetre, s.spot)
+
+        def _notional(strike) -> dict:
+            row = notio.loc[strike] if strike in notio.index else None
+            return {c: float(row[c]) if row is not None else 0.0 for c in notio.columns}
         hvl = metrics.zero_gamma(df, s.spot, weight_col="volume")
+        zg_info = metrics.zero_gamma_info(df, s.spot)
 
         # Transposition d'échelle optionnelle : ?scale=NQ exprime les niveaux
         # NDX en prix NQ (cf. app._transform_for / le sélecteur d'unité). Utile
         # quand on trade le future mais que les niveaux viennent de l'indice.
         scale = request.args.get("scale")
         xf = (lambda v: v)
+        scale_warning = None
         if scale and scale.upper() != symbol:
+            from . import scales
             from .app import _transform_for
-            xf, _, _ = _transform_for(symbol, scale.upper())
+            xf, ratio, mode = _transform_for(symbol, scale.upper())
+            target = scales.scale_by_key(scale.upper())
+            # même mise en garde que le dashboard (app._scale_note) : un
+            # ratio SP <-> ND dérive, ces niveaux ne sont qu'un repère instantané
+            if mode == "ratio" and target is not None and target.cross_family(symbol):
+                scale_warning = (f"transposition croisée {symbol} -> {target.label} "
+                                 f"(ratio ×{ratio:.4f}) : repère instantané, "
+                                 "le ratio dérive dans le temps")
 
         def _t(v):
             return float(xf(v)) if isinstance(v, (int, float)) else v
@@ -309,15 +365,49 @@ def register_api(app) -> None:
         return jsonify({
             "symbol": symbol,
             "scale": (scale.upper() if scale else symbol),
+            "scale_warning": scale_warning,
             "spot": _t(s.spot),
             "zero_gamma": _t(s.zero_gamma),
+            # "ok" | "no_flip" (régime franc jusqu'à ±25 %) | "no_data"
+            "zero_gamma_status": zg_info["status"],
+            # $ de GEX net par point d'indice au flip (non transposé)
+            "zero_gamma_slope": zg_info["slope"],
+            # même flip si le smile suit le spot (sticky moneyness) : l'écart
+            # avec zero_gamma borne l'incertitude due à la dynamique de vol
+            "zero_gamma_moneyness": _t(metrics.zero_gamma_info(
+                df, s.spot, sticky="moneyness")["level"]),
             "hvl": _t(hvl),
             "key_levels": {k: _t(v) for k, v in keys.items()},
+            # Notionnel de l'open interest du périmètre `bucket`, en $ (non
+            # transposé) : Σ OI × multiplicateur × spot. Une taille, sans signe.
+            "notional_total": float(notio["notional"].sum()),
+            "notional_calls_total": float(notio["notional_calls"].sum()),
+            "notional_puts_total": float(notio["notional_puts"].sum()),
+            # GEX1-5 : classés par |GEX net| (`gex`, inchangé) ; décomposition en
+            # $ par 1 % (non transposée) : calls (≥ 0), puts (≤ 0), brut
             "gex_walls": [
-                {"strike": _t(float(r.strike)), "gex": float(r.gex), "expiry": str(r.expiry)}
+                {"strike": _t(float(r.strike)), "gex": float(r.gex), "expiry": str(r.expiry),
+                 "gex_calls": float(r.gex_calls), "gex_puts": float(r.gex_puts),
+                 "gex_gross": float(r.gex_gross), **_notional(r.strike)}
                 for r in levels.itertuples()
             ],
         })
+
+    @server.route("/api/v1/<symbol>/book")
+    def _book(symbol):
+        """GEX/DEX sur book dealer estimé (OI + flux signé du jour, cf.
+        gex/positioning.py), à côté des valeurs naïves, avec la lecture de
+        régime correspondante : une seule hypothèse pour GEX et DEX."""
+        from . import positioning
+        symbol = symbol.upper()
+        s, df = _current_summary(symbol)
+        if s is None or df is None:
+            return jsonify({"error": "indisponible (pas encore de premier pull)"}), 404
+        flow = positioning.daily_taker_flow(symbol, datetime.now(ET).date())
+        b = positioning.book_summary(df, flow, s.spot)
+        r = metrics.regime_read(b["net_gex_book"], b["net_dex_book"])
+        return jsonify({"symbol": symbol, "spot": s.spot, **b,
+                        "regime_book": {k: r[k] for k in ("gex_frein", "dex_sign", "severity")}})
 
     @server.route("/api/v1/<symbol>/regime")
     def _regime(symbol):
@@ -343,7 +433,7 @@ def register_api(app) -> None:
             return jsonify({"error": "indisponible (pas encore de premier pull)"}), 404
         if bucket in EXPIRY_BUCKETS:
             today = datetime.now(ET).date()
-            df = df[metrics.bucket_mask(df, bucket, today)]
+            df = metrics.select_bucket(df, bucket, today)
         cols = ["strike", "type", "expiry", "open_interest", "gex", "dex"]
         rows = df[cols].copy()
         rows["expiry"] = rows["expiry"].astype(str)
@@ -397,6 +487,19 @@ def register_api(app) -> None:
                         "above": bool(v > digest_mod.VIX_SEUIL),
                         "grade": digest_mod.vix_grade(float(v))})
 
+    @server.route("/api/v1/vxn")
+    def _vxn():
+        """VXN : recalculé en séance (méthode CBOE sur la chaîne NDX, non
+        officiel) ou, à défaut, dernière clôture officielle CBOE. `source`
+        dit lequel est affiché ; les deux sont détaillés."""
+        from . import vxn as vxn_mod
+        out = dict(vxn_mod.latest())
+        if "value" in out:
+            out["value"] = round(out["value"], 2)
+        out["note"] = ("calc = recalculé à partir des options NDX, non officiel ; "
+                       "officiel = clôture publiée par le CBOE")
+        return jsonify(out)
+
     @server.route("/api/v1/<symbol>/spot")
     def _context_spot(symbol):
         """Spot temps réel + variation du jour pour un sous-jacent SANS chaîne
@@ -411,14 +514,51 @@ def register_api(app) -> None:
         from .rtquote import QUOTES, credentials_present
         symbol = symbol.upper()
         live = QUOTES.price(symbol) if credentials_present() else None
-        day = request.args.get("date") or datetime.now(ET).date().isoformat()
-        bars = store.load_prices(symbol, day)
+        equity = store.is_equity(symbol)
+        day = request.args.get("date") or (store.equity_session_day(datetime.now(ET)) if equity
+                                           else datetime.now(ET).date().isoformat())
+        if equity and not request.args.get("date"):
+            # week-end : pas de séance ; on se place sur la prochaine (lundi),
+            # dont la référence est la clôture de vendredi 16:00
+            while pd.Timestamp(day).weekday() >= 5:
+                day = (pd.Timestamp(day) + pd.Timedelta(days=1)).strftime("%Y-%m-%d")
+        # actions / ETF : séance 23/5 (20:00 la veille -> 20:00), cf. store.load_session_prices
+        bars = store.load_session_prices(symbol, day)
         open_ = float(bars["open"].iloc[0]) if not bars.empty else None
         spot = live if live is not None else (
             float(bars["close"].iloc[-1]) if not bars.empty else None)
         if spot is None:
             return jsonify({"error": "indisponible (pas de cotation aujourd'hui)"}), 404
         out = {"symbol": symbol, "spot": round(float(spot), 4), "live": live is not None}
+        # Futures capturés en ticks : référence = séance CME (00:00 Paris) et
+        # clôture de la séance précédente (23:00 Paris), pas minuit New York.
+        ref = None if request.args.get("date") else store.session_reference(
+            symbol, datetime.now(ET))
+        if ref is not None:
+            open_ = ref["open"]
+            out["reference"] = "seance_cme"
+            out["session"] = ref["session"]
+            out["open_time"] = datetime.fromtimestamp(ref["open_ts"], ET).isoformat()
+            if "prev_close" in ref:
+                pc = ref["prev_close"]
+                out["prev_close"] = round(pc, 4)
+                out["prev_close_time"] = datetime.fromtimestamp(ref["prev_close_ts"], ET).isoformat()
+                out["change_vs_prev_close"] = round(float(spot) - pc, 4)
+                out["change_pct_vs_prev_close"] = round((float(spot) - pc) / pc * 100, 3) if pc else None
+        elif equity:
+            out["reference"] = "seance_23h"         # ouverture = 20:00 ET la veille
+            out["session"] = day
+            if open_ is not None:
+                out["open_time"] = pd.Timestamp(bars["timestamp"].iloc[0]).tz_localize(ET).isoformat()
+            prev = store.previous_regular_close(symbol, day)
+            if prev:
+                _, pc, pts = prev
+                out["prev_close"] = round(pc, 4)          # clôture officielle 16:00
+                out["prev_close_time"] = (pts + pd.Timedelta(minutes=1)).tz_localize(ET).isoformat()
+                out["change_vs_prev_close"] = round(float(spot) - pc, 4)
+                out["change_pct_vs_prev_close"] = round((float(spot) - pc) / pc * 100, 3) if pc else None
+        elif open_ is not None:
+            out["reference"] = "jour_new_york"     # première bougie après 00:00 ET
         if open_ is not None:
             out["open"] = round(open_, 4)
             out["change"] = round(float(spot) - open_, 4)
@@ -456,38 +596,8 @@ def register_api(app) -> None:
         if symbol not in ("NQ", "ES"):
             return jsonify({"error": "symbole non couvert (NQ/ES seulement)"}), 404
 
-        def gen():
-            last_sent = None
-            last_heartbeat = time.monotonic()
-            # ~10 vérifications/s : la boucle est en mémoire (aucun réseau), le
-            # coût est négligeable ; on n'ÉMET vers le navigateur que sur
-            # changement, jamais à un rythme fixe (c'est ça, le "poussé").
-            #
-            # Heartbeat (2026-10-05) : sans lui, un symbole dont le prix ne
-            # bouge pas (marché fermé, séance calme) n'écrit RIEN sur la
-            # connexion pendant des heures — une connexion morte (onglet
-            # fermé sans fermeture TCP propre, wifi coupé côté client) ne se
-            # détecte alors JAMAIS (aucune écriture ne peut échouer si on
-            # n'écrit rien), et le thread waitress qui la sert reste occupé
-            # indéfiniment. Un commentaire SSE toutes les ~15s force une
-            # écriture régulière : une connexion morte échoue vite (le
-            # générateur s'arrête, le thread se libère), une connexion vivante
-            # ignore silencieusement la ligne (convention SSE standard).
-            while True:
-                px = _futures_last_price(symbol)
-                if px is not None:
-                    rounded = scalp.round_to_tick(symbol, float(px))
-                    if rounded != last_sent:
-                        last_sent = rounded
-                        yield f"data: {rounded}\n\n"
-                        last_heartbeat = time.monotonic()
-                now = time.monotonic()
-                if now - last_heartbeat >= 15.0:
-                    yield ": keepalive\n\n"
-                    last_heartbeat = now
-                time.sleep(0.1)
-
-        return Response(gen(), mimetype="text/event-stream",
+        ch = price_channel(symbol)
+        return Response(broadcast.sse_events(ch), mimetype="text/event-stream",
                         headers={"Cache-Control": "no-cache",
                                  "X-Accel-Buffering": "no"})
 

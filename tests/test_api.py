@@ -287,17 +287,164 @@ def test_stream_route_refuse_les_symboles_hors_nq_es():
 
 
 def test_stream_route_emet_un_evenement_sse_par_changement(monkeypatch):
-    """Le flux SSE n'émet qu'au changement de prix, jamais à un rythme fixe :
-    trois valeurs successives dont un doublon -> deux événements seulement."""
-    from gex import api, capturebus
+    """Le flux SSE ne publie qu'au changement de prix, jamais à un rythme fixe :
+    trois valeurs successives dont un doublon -> deux publications seulement,
+    faites par UN producteur partagé (cf. gex/broadcast.py). Un abonné reçoit
+    le dernier prix publié."""
+    import time as _t
+    from gex import api, broadcast, capturebus
+    broadcast._channels.pop(("price", "NQ"), None)
     monkeypatch.setattr(capturebus, "remote_url", lambda: None)
     valeurs = iter([30500.0, 30500.0, 30500.25])
     monkeypatch.setattr(api, "_futures_last_price", lambda s: next(valeurs, 30500.25))
-    monkeypatch.setattr(api.time, "sleep", lambda s: None)   # la boucle ne doit pas dormir en test
 
     resp = _client().get("/api/v1/NQ/stream")
     assert resp.mimetype == "text/event-stream"
     gen = resp.response
-    first = next(gen)
-    second = next(gen)
-    assert first == b"data: 30500.0\n\n" and second == b"data: 30500.25\n\n"
+    assert next(gen) in (b"data: 30500.0\n\n", b"data: 30500.25\n\n")
+    _t.sleep(0.5)
+    ch = broadcast._channels[("price", "NQ")]
+    assert ch._version == 2 and ch._payload == "data: 30500.25\n\n"
+    gen.close()
+
+
+def test_levels_expose_statut_du_flip_et_book():
+    _seed("TST9")
+    c = _client()
+    body = c.get("/api/v1/TST9/levels").get_json()
+    assert body["zero_gamma_status"] in ("ok", "no_flip", "no_data")
+    assert "zero_gamma_moneyness" in body and body["scale_warning"] is None
+    book = c.get("/api/v1/TST9/book").get_json()
+    assert book["net_gex_book"] == pytest.approx(book["net_gex_naive"])  # aucun print
+
+
+def test_levels_transposition_croisee_signalee(monkeypatch):
+    from gex import app as app_mod
+    _seed("SPX")
+    monkeypatch.setattr(app_mod, "_transform_for", lambda s, k: ((lambda v: v * 3.6), 3.6, "ratio"))
+    body = _client().get("/api/v1/SPX/levels?scale=NDX").get_json()
+    assert body["scale_warning"] and "dérive" in body["scale_warning"]
+
+
+def test_levels_expose_le_notionnel_de_l_open_interest():
+    """Σ OI × multiplicateur × spot : 100 calls et 200 puts au strike 100, spot 100."""
+    _seed("TSTN")
+    body = _client().get("/api/v1/TSTN/levels?bucket=Tout").get_json()
+    mur = body["gex_walls"][0]
+    assert mur["notional_calls"] == pytest.approx(100 * 100 * 100.0)
+    assert mur["notional_puts"] == pytest.approx(200 * 100 * 100.0)
+    assert mur["notional"] == pytest.approx(3_000_000.0)
+    assert body["notional_total"] == pytest.approx(3_000_000.0)
+    assert body["notional_calls_total"] + body["notional_puts_total"] == body["notional_total"]
+    assert "gex_gross" in mur                      # champs ajoutés, rien de retiré
+
+
+def test_spot_futures_reference_seance_cme(tmp_path, monkeypatch):
+    """Futures : ouverture = premier tick de la séance CME (00:00 Paris), plus
+    la clôture de la séance précédente (dernier tick, 23:00 Paris). Régression
+    du 04/12/2026 : l'« open » était la bougie de 00:00 New York (06:00 Paris)
+    et les briefs annonçaient des variations fausses."""
+    from datetime import datetime as dt, timezone
+    from gex import rtquote, store
+    from gex.config import SETTINGS
+
+    monkeypatch.setattr(SETTINGS, "data_dir", tmp_path)
+    store._SESSION_REF.clear()
+    d = tmp_path / "ticks" / "NQ"
+    d.mkdir(parents=True)
+    ep = lambda *a: dt(*a, tzinfo=timezone.utc).timestamp()  # noqa: E731
+    pd.DataFrame({"ts": [ep(2026, 12, 2, 23, 0), ep(2026, 12, 3, 21, 59), ep(2026, 12, 3, 21, 59)],
+                  "price": [27500.0, 27650.0, 27655.75]}).to_parquet(d / "2026-12-03.parquet")
+    pd.DataFrame({"ts": [ep(2026, 12, 3, 23, 0), ep(2026, 12, 3, 23, 0), ep(2026, 12, 4, 5, 0)],
+                  "price": [27676.5, 27677.0, 27100.0]}).to_parquet(d / "2026-12-04.parquet")
+    monkeypatch.setattr(rtquote, "credentials_present", lambda: True)
+    monkeypatch.setattr(rtquote.QUOTES, "price", lambda sym: 27051.25)
+    monkeypatch.setattr(store, "load_prices", lambda sym, day: pd.DataFrame(
+        {"open": [27087.25], "close": [27051.25]}))
+
+    class _Now(dt):
+        @classmethod
+        def now(cls, tz=None):
+            return dt(2026, 12, 4, 7, 19, tzinfo=timezone.utc).astimezone(tz)
+    from gex import api
+    monkeypatch.setattr(api, "datetime", _Now)
+
+    body = _client().get("/api/v1/NQ/spot").get_json()
+    assert body["reference"] == "seance_cme" and body["session"] == "2026-12-04"
+    assert body["open"] == 27676.5 and body["prev_close"] == 27655.75
+    assert body["change"] == pytest.approx(-625.25)
+    assert body["change_vs_prev_close"] == pytest.approx(-604.5)
+    assert body["change_pct_vs_prev_close"] == pytest.approx(-2.186, abs=1e-3)
+    assert body["open_time"].startswith("2026-12-03T18:00")
+
+
+def test_spot_sans_ticks_garde_le_jour_new_york(monkeypatch, tmp_path):
+    from gex import rtquote, store
+    from gex.config import SETTINGS
+
+    monkeypatch.setattr(SETTINGS, "data_dir", tmp_path)
+    monkeypatch.setattr(rtquote, "credentials_present", lambda: False)
+    monkeypatch.setattr(store, "load_prices", lambda sym, day: pd.DataFrame(
+        {"open": [80.0], "close": [80.5]}))
+    body = _client().get("/api/v1/ZT/spot").get_json()
+    assert body["reference"] == "jour_new_york" and "prev_close" not in body
+
+
+def test_spot_etf_seance_23h_et_cloture_officielle(tmp_path, monkeypatch):
+    """QQQ : séance de lundi 20:00 à mardi 20:00, variation depuis la clôture
+    officielle de 16:00 de la veille (pas la dernière bougie d'after-hours)."""
+    from datetime import datetime as dt
+    from gex import api, rtquote, store
+    from gex.config import SETTINGS
+    from gex.metrics import ET
+
+    monkeypatch.setattr(SETTINGS, "data_dir", tmp_path)
+    d = tmp_path / "prices" / "QQQ"
+    d.mkdir(parents=True)
+    row = lambda t, c: {"timestamp": pd.Timestamp(t), "open": c, "high": c, "low": c,  # noqa: E731
+                        "close": c, "source": "dxfeed"}
+    pd.DataFrame([row("2026-12-07 15:59", 700.0), row("2026-12-07 19:59", 702.0),
+                  row("2026-12-07 20:00", 703.0)]).to_parquet(d / "2026-12-07.parquet")
+    pd.DataFrame([row("2026-12-08 03:00", 707.0)]).to_parquet(d / "2026-12-08.parquet")
+    monkeypatch.setattr(rtquote, "credentials_present", lambda: False)
+
+    class _Now(dt):
+        @classmethod
+        def now(cls, tz=None):
+            return dt(2026, 12, 8, 3, 5, tzinfo=ET)
+    monkeypatch.setattr(api, "datetime", _Now)
+    body = _client().get("/api/v1/QQQ/spot").get_json()
+    assert body["reference"] == "seance_23h" and body["session"] == "2026-12-08"
+    assert body["open"] == 703.0 and body["open_time"].startswith("2026-12-07T20:00")
+    assert body["prev_close"] == 700.0 and body["prev_close_time"].startswith("2026-12-07T16:00")
+    assert body["spot"] == 707.0 and body["change_pct_vs_prev_close"] == pytest.approx(1.0)
+
+
+def test_spot_etf_le_week_end_vise_la_seance_de_lundi(tmp_path, monkeypatch):
+    from datetime import datetime as dt
+    from gex import api, rtquote
+    from gex.config import SETTINGS
+    from gex.metrics import ET
+
+    monkeypatch.setattr(SETTINGS, "data_dir", tmp_path)
+    d = tmp_path / "prices" / "QQQ"
+    d.mkdir(parents=True)
+    row = lambda t, c: {"timestamp": pd.Timestamp(t), "open": c, "high": c, "low": c,  # noqa: E731
+                        "close": c, "source": "dxfeed"}
+    pd.DataFrame([row("2026-12-04 15:59", 654.785), row("2026-12-04 18:38", 649.55)]
+                 ).to_parquet(d / "2026-12-04.parquet")
+    pd.DataFrame([row("2026-12-05 07:51", 647.56)]).to_parquet(d / "2026-12-05.parquet")
+    monkeypatch.setattr(rtquote, "credentials_present", lambda: False)
+
+    class _Now(dt):
+        @classmethod
+        def now(cls, tz=None):
+            return dt(2026, 12, 5, 13, 0, tzinfo=ET)
+    monkeypatch.setattr(api, "datetime", _Now)
+    r = _client().get("/api/v1/QQQ/spot")
+    assert r.status_code == 404            # séance de lundi pas encore ouverte, rien à coter
+    pd.DataFrame([row("2026-12-05 13:44", 647.56)]).to_parquet(d / "2026-12-05.parquet")
+    monkeypatch.setattr(rtquote, "credentials_present", lambda: True)
+    monkeypatch.setattr(rtquote.QUOTES, "price", lambda sym: 647.56)
+    body = _client().get("/api/v1/QQQ/spot").get_json()
+    assert body["session"] == "2026-12-07" and body["prev_close"] == 654.785   # pas le samedi

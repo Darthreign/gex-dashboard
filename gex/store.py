@@ -6,6 +6,7 @@
 """
 from __future__ import annotations
 
+import json
 import logging
 import os
 import threading
@@ -133,6 +134,14 @@ def save_snapshot(symbol: str, df: pd.DataFrame, ts: datetime) -> Path:
     return path
 
 
+def save_open_interest(symbol: str, df: pd.DataFrame, ts: datetime) -> Path:
+    """Open interest de la chaîne COMPLÈTE, un fichier par jour de collecte
+    (réécrit si la collecte est relancée le même jour)."""
+    path = _ensure(SETTINGS.data_dir / "oi" / symbol / f"{ts:%Y-%m-%d}.parquet")
+    _write_atomic(df, path)
+    return path
+
+
 def append_daily(kind: str, symbol: str, row: dict, ts: datetime) -> Path:
     """Ajoute une ligne à un fichier journalier (flows) — petit, réécrit à chaque fois."""
     path = _ensure(SETTINGS.data_dir / kind / symbol / f"{ts:%Y-%m-%d}.parquet")
@@ -184,6 +193,14 @@ def append_prices(symbol: str, rows: list[dict], ts: datetime) -> Path:
     Le filtre d'export ne laisse passer que `source == "cboe"`, donc les
     oublier ici les rendrait partageables par défaut.
     """
+    # un lot à cheval sur minuit (New York) va dans deux fichiers, pas un seul
+    days = {f"{r['timestamp']:%Y-%m-%d}" for r in rows if hasattr(r.get("timestamp"), "strftime")}
+    if len(days) > 1:
+        last = None
+        for d in sorted(days):
+            last = append_prices(symbol, [r for r in rows if f"{r['timestamp']:%Y-%m-%d}" == d],
+                                 next(r["timestamp"] for r in rows if f"{r['timestamp']:%Y-%m-%d}" == d))
+        return last
     path = _ensure(SETTINGS.data_dir / "prices" / symbol / f"{ts:%Y-%m-%d}.parquet")
     with _lock_for(path):
         new = pd.DataFrame(rows)
@@ -192,6 +209,29 @@ def append_prices(symbol: str, rows: list[dict], ts: datetime) -> Path:
         new = new.drop_duplicates(subset="timestamp", keep="last").sort_values("timestamp")
         _write_atomic(new, path)
     return path
+
+
+# Indices dont la chaîne vient aussi de dxFeed sous la clé `<SYMBOLE>_RT`
+# (cf. scheduler.native_index_key). Leur historique CBOE n'avance plus depuis
+# la coupure du 19/11/2026 : sans la clé native, la clôture de référence restait
+# figée à cette date et les murs étaient évalués à un prix périmé (QQQ à 646,7
+# pour un cours de 674 le 03/12/2026).
+NATIVE_SPOT_KEYS = {"SPX": "SPX_RT", "NDX": "NDX_RT", "SPY": "SPY_RT", "QQQ": "QQQ_RT"}
+
+
+def _spot_history(symbol: str) -> pd.DataFrame:
+    """Historique des relevés de spot de `symbol`, complété par celui de sa
+    chaîne native s'il en a une : le plus récent des deux l'emporte."""
+    h = load_history(symbol)
+    native = NATIVE_SPOT_KEYS.get(symbol)
+    if native is None:
+        return h
+    n = load_history(native)
+    if n.empty or "spot" not in n.columns:
+        return h
+    if h.empty or "spot" not in h.columns:
+        return n
+    return pd.concat([h[["timestamp", "spot"]], n[["timestamp", "spot"]]], ignore_index=True)
 
 
 def previous_close_spot(symbol: str, day: str | None = None) -> float | None:
@@ -203,12 +243,163 @@ def previous_close_spot(symbol: str, day: str | None = None) -> float | None:
     (cf. metrics.gex_at_spot).
     """
     day = day or datetime.now().strftime("%Y-%m-%d")
-    h = load_history(symbol)
+    h = _spot_history(symbol)
     if h.empty or "spot" not in h.columns:
         return None
     ts = pd.to_datetime(h["timestamp"])
-    prev = h[ts.dt.strftime("%Y-%m-%d") < day].sort_values("timestamp")
+    keep = ts.dt.strftime("%Y-%m-%d") < day
+    if symbol in NATIVE_SPOT_KEYS:
+        # La chaîne native est relevée jour et nuit : sans ce filtre, la
+        # « clôture » était le dernier relevé de la nuit (QQQ à 659,35 à 23h58
+        # le 03/12 pour une clôture à 671,9).
+        minute = ts.dt.hour * 60 + ts.dt.minute
+        lo, hi = session_spot_window(symbol)
+        # jours ouvrés seulement : le samedi, la chaîne est relevée à un cours
+        # figé (QQQ à 647,56 le 05/12/2026 pour une clôture vendredi à 654,8)
+        keep &= (minute >= lo) & (minute <= hi) & (ts.dt.day_of_week < 5)
+    prev = h[keep].sort_values("timestamp", kind="stable")
     return float(prev["spot"].iloc[-1]) if not prev.empty else None
+
+
+SESSION_SPOT_MIN = (9 * 60 + 30, 16 * 60 + 15)   # minutes de New York, clôture + dernier relevé
+# ETF : cotés après 16:00 (after-hours, puis nuit en 23/5) ; un relevé de 16:05
+# n'est plus la clôture. Seule la minute 16:00 est gardée après la cloche.
+EQUITY_SPOT_MIN = (9 * 60 + 30, 16 * 60)
+
+
+def session_spot_window(symbol: str) -> tuple[int, int]:
+    return EQUITY_SPOT_MIN if is_equity(symbol) else SESSION_SPOT_MIN
+
+
+def _session_close_path() -> Path:
+    return SETTINGS.data_dir / "session_close.json"
+
+
+_SESSION_CLOSE: tuple[int, dict] | None = None      # (mtime_ns, contenu)
+
+
+def session_close(symbol: str) -> tuple[str, float] | None:
+    """(jour, prix) du dernier relevé de 16h00 New York pour `symbol` : les futures
+    NQ/ES, dont l'historique ne porte que les collectes de 10h et 14h."""
+    global _SESSION_CLOSE
+    try:
+        mtime = _session_close_path().stat().st_mtime_ns
+        if _SESSION_CLOSE is None or _SESSION_CLOSE[0] != mtime:
+            _SESSION_CLOSE = (mtime, json.loads(_session_close_path().read_text(encoding="utf-8")))
+        hit = _SESSION_CLOSE[1].get(symbol)
+        return (str(hit["day"]), float(hit["spot"])) if hit else None
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+
+
+def save_session_close(symbol: str, day: str, spot: float) -> None:
+    path = _session_close_path()
+    try:
+        content = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        content = {}
+    content[symbol] = {"day": day, "spot": float(spot)}
+    tmp = path.with_suffix(f".{os.getpid()}.tmp")
+    tmp.write_text(json.dumps(content, indent=1), encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def last_session_spot(symbol: str) -> float | None:
+    """Dernier spot relevé EN SÉANCE cash (09:30–16:15 New York), quel qu'en soit
+    le jour : la clôture du jour dès 16:00, celle de la veille avant l'ouverture.
+
+    Sert au CÔTÉ des murs hors séance (cf. app.side_spot). Les relevés hors
+    séance (relance, futures de nuit) sont écartés : un gap de nuit ne doit pas
+    déplacer les murs avant l'ouverture du cash. L'historique est daté en heure
+    de New York. Le relevé de 16h00 (`session_close`, NQ/ES) l'emporte s'il est
+    plus récent que le dernier point d'historique en séance."""
+    close = session_close(symbol)
+    h = _spot_history(symbol)
+    if h.empty or "spot" not in h.columns:
+        return close[1] if close else None
+    ts = pd.to_datetime(h["timestamp"])
+    minute = ts.dt.hour * 60 + ts.dt.minute
+    lo, hi = session_spot_window(symbol)
+    ok = h[(minute >= lo) & (minute <= hi) & (ts.dt.day_of_week < 5)]
+    if ok.empty:
+        return close[1] if close else None
+    last = ok.sort_values("timestamp", kind="stable").iloc[-1]
+    if close and pd.Timestamp(f"{close[0]} 16:00") >= pd.Timestamp(last["timestamp"]):
+        return close[1]
+    return float(last["spot"])
+
+
+# --- Séances des actions et ETF (23/5 depuis le 06/12/2026) ------------------
+# Une séance va de son ouverture à sa clôture : de 20:00 New York la veille
+# (séance de nuit : ATS dès 20:00, Nasdaq / NYSE Arca à partir de 21:00 depuis
+# le 06/12/2026) jusqu'à 20:00 (fin de l'after-hours). La séance porte la date
+# de son jour de bourse : celle qui s'ouvre dimanche 20:00 est celle du lundi.
+# La clôture de référence reste la clôture officielle de 16:00.
+# Les fichiers data/prices restent datés au jour calendaire de New York ;
+# `load_session_prices` recompose la séance à la lecture.
+EQUITY_SESSION_START_H = 20
+REGULAR_MIN = (9 * 60 + 30, 16 * 60)          # séance régulière, minutes de New York
+
+
+def is_equity(symbol: str) -> bool:
+    """Action ou ETF coté en 23/5 : SPY, QQQ et les constituants suivis."""
+    from .config import UNDERLYINGS
+    u = UNDERLYINGS.get(symbol)
+    return symbol in ("SPY", "QQQ") or (u is not None and u.role == "constituent")
+
+
+def equity_session_day(ts_et: datetime) -> str:
+    """Jour de bourse d'un instant (heure de New York, avec ou sans fuseau)."""
+    from datetime import timedelta
+    return (ts_et + timedelta(hours=24 - EQUITY_SESSION_START_H)).strftime("%Y-%m-%d")
+
+
+def load_session_prices(symbol: str, day: str) -> pd.DataFrame:
+    """Bougies 1 min de la séance `day`. Actions / ETF : de 20:00 la veille à
+    20:00, recomposées depuis deux fichiers calendaires ; autres symboles : le
+    fichier du jour tel quel."""
+    if not is_equity(symbol):
+        return load_prices(symbol, day)
+    prev = (pd.Timestamp(day) - pd.Timedelta(days=1)).strftime("%Y-%m-%d")
+    parts = []
+    for d, evening in ((prev, True), (day, False)):
+        df = load_prices(symbol, d)
+        if df.empty or "timestamp" not in df:
+            continue
+        h = pd.to_datetime(df["timestamp"]).dt.hour
+        parts.append(df[(h >= EQUITY_SESSION_START_H) if evening else (h < EQUITY_SESSION_START_H)])
+    parts = [p for p in parts if not p.empty]
+    if not parts:
+        return pd.DataFrame()
+    out = pd.concat(parts, ignore_index=True)
+    return out.sort_values("timestamp", kind="stable").reset_index(drop=True)
+
+
+def regular_close(bars: pd.DataFrame) -> tuple[float, pd.Timestamp] | None:
+    """(clôture officielle, minute) : close de la dernière bougie de la séance
+    régulière (15:59, qui se clôt à 16:00). None sans bougie régulière."""
+    if bars is None or bars.empty:
+        return None
+    ts = pd.to_datetime(bars["timestamp"])
+    m = ts.dt.hour * 60 + ts.dt.minute
+    reg = bars[(m >= REGULAR_MIN[0]) & (m < REGULAR_MIN[1])]
+    if reg.empty:
+        return None
+    reg = reg.sort_values("timestamp", kind="stable")
+    return float(reg["close"].iloc[-1]), pd.Timestamp(reg["timestamp"].iloc[-1])
+
+
+def previous_regular_close(symbol: str, day: str, lookback: int = 10):
+    """Clôture officielle de la dernière séance antérieure à `day` qui en a une."""
+    d = pd.Timestamp(day)
+    for i in range(1, lookback + 1):
+        if (d - pd.Timedelta(days=i)).weekday() >= 5:
+            continue          # le week-end, la capture écrit des cotes figées : jamais une clôture
+        prev = (d - pd.Timedelta(days=i)).strftime("%Y-%m-%d")
+        hit = regular_close(load_session_prices(symbol, prev))
+        if hit:
+            return prev, *hit
+    return None
 
 
 def price_days(symbol: str) -> list[str]:
@@ -217,6 +408,15 @@ def price_days(symbol: str) -> list[str]:
     if not root.exists():
         return []
     return sorted(p.stem for p in root.glob("*.parquet"))
+
+
+def last_price_day(symbol: str) -> pd.DataFrame:
+    """Bougies 1 min de la dernière journée qui en a (vide si aucune)."""
+    for day in reversed(price_days(symbol)):
+        bars = load_prices(symbol, day)
+        if not bars.empty:
+            return bars.sort_values("timestamp")
+    return pd.DataFrame()
 
 
 def load_prices(symbol: str, day: str) -> pd.DataFrame:
@@ -250,6 +450,22 @@ def append_ticks(symbol: str, rows: list[dict], ts: datetime) -> Path | None:
     return path
 
 
+def append_quotes(symbol: str, day: str, hour: str, rows: list[tuple], columns) -> Path | None:
+    """Ajoute des cotations au parquet HORAIRE `quotes/<produit>/<séance>/<HH>.parquet`
+    (HH = heure UTC). Un fichier par heure et non par jour : les cotations sont
+    bien plus nombreuses que les transactions, et relire-réécrire la journée
+    entière à chaque vidange coûterait de plus en plus cher au fil de la séance."""
+    if not rows:
+        return None
+    path = _ensure(SETTINGS.data_dir / "quotes" / symbol / day / f"{hour}.parquet")
+    with _lock_for(path):
+        new = pd.DataFrame(rows, columns=list(columns))
+        if path.exists():
+            new = pd.concat([pd.read_parquet(path), new], ignore_index=True)
+        _write_atomic(new, path)
+    return path
+
+
 def load_ticks(symbol: str, day: str) -> pd.DataFrame:
     path = SETTINGS.data_dir / "ticks" / symbol / f"{day}.parquet"
     return pd.read_parquet(path) if path.exists() else pd.DataFrame()
@@ -263,6 +479,62 @@ def tick_days(symbol: str) -> list[str]:
     if not root.exists():
         return []
     return sorted(p.stem for p in root.glob("*.parquet"))
+
+
+_SESSION_REF: dict[tuple[str, str], tuple] = {}
+
+
+def _edge_tick(symbol: str, day: str, last: bool):
+    """(prix, epoch s) du premier ou du dernier tick d'un fichier de séance,
+    tri stable (271 prints par milliseconde possibles, cf. ticks dxFeed)."""
+    df = load_ticks(symbol, day)
+    if df.empty or "price" not in df:
+        return None
+    df = df[["ts", "price"]].sort_values("ts", kind="stable")
+    row = df.iloc[-1] if last else df.iloc[0]
+    ts = row["ts"]
+    ts = ts.timestamp() if hasattr(ts, "timestamp") else float(ts)
+    return float(row["price"]), ts
+
+
+def session_reference(symbol: str, now: datetime) -> dict | None:
+    """Ouverture de la séance CME en cours et clôture de la séance précédente,
+    lues sur les ticks. Un fichier `ticks/<sym>/<jour>.parquet` = une séance
+    (ouverte à 18:00 ET la veille = 00:00 Paris, cf. scheduler : date ET + 6 h).
+
+    Remplace, pour les futures, la « première bougie du jour de New York »
+    (00:00 ET = 06:00 Paris) qui faisait disparaître les six premières heures
+    de la séance — cause des variations fausses des briefs des 03 et 04/12/2026.
+    `now` doit porter un fuseau. None si le symbole n'a pas de ticks."""
+    from datetime import timedelta
+    from zoneinfo import ZoneInfo
+    days = tick_days(symbol)
+    if not days:
+        return None
+    current = (now.astimezone(ZoneInfo("America/New_York")) + timedelta(hours=6)).strftime("%Y-%m-%d")
+    past = [d for d in days if d <= current]
+    if not past:
+        return None
+    day = past[-1]
+    prev = past[-2] if len(past) > 1 else None
+    out = {"session": day}
+    key = (symbol, day)
+    if key not in _SESSION_REF:
+        first = _edge_tick(symbol, day, last=False)
+        if first is None:
+            return None
+        _SESSION_REF[key] = first            # l'ouverture ne bouge plus une fois écrite
+    out["open"], out["open_ts"] = _SESSION_REF[key]
+    if prev:
+        pkey = (symbol, prev, "close")
+        if pkey not in _SESSION_REF:
+            last = _edge_tick(symbol, prev, last=True)
+            if last is not None:
+                _SESSION_REF[pkey] = last
+        if pkey in _SESSION_REF:
+            out["prev_session"] = prev
+            out["prev_close"], out["prev_close_ts"] = _SESSION_REF[pkey]
+    return out
 
 
 def append_tape(symbol: str, rows: list[dict], ts: datetime) -> Path:
@@ -305,14 +577,16 @@ def append_optprints(symbol: str, rows: list[dict], ts: datetime) -> Path | None
     return path
 
 
-def load_optprints(symbol: str, day: str) -> pd.DataFrame:
+def load_optprints(symbol: str, day: str, columns: list[str] | None = None) -> pd.DataFrame:
     """Tous les prints bruts d'options d'un sous-jacent pour un jour (ET), triés
-    par heure d'échange (tri STABLE : plusieurs prints partagent la même ms)."""
+    par heure d'échange (tri STABLE : plusieurs prints partagent la même ms).
+    `columns` restreint la lecture (un jour de SPX pèse ~1 M de lignes)."""
     root = SETTINGS.data_dir / "optprints" / symbol / day
     files = sorted(root.glob("*.parquet")) if root.exists() else []
     if not files:
         return pd.DataFrame()
-    df = pd.concat([pd.read_parquet(f) for f in files], ignore_index=True)
+    cols = None if columns is None else sorted(set(columns) | {"ts"})
+    df = pd.concat([pd.read_parquet(f, columns=cols) for f in files], ignore_index=True)
     return df.sort_values("ts", kind="stable").reset_index(drop=True)
 
 
