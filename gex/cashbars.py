@@ -1,7 +1,14 @@
 """Bougies 1 minute des sous-jacents cash (QQQ, NDX, SPX, SPY) et du VIX pour Squirrel X.
 
-Affichage seulement : ni transactions ni volume. Deux lectures, toutes deux
-bornées à la séance cash (09:30–16:00 New York, jours ouvrés) :
+Affichage seulement : ni transactions ni volume. Bornées à la séance de chaque
+symbole :
+
+- QQQ et SPY (23/5 depuis le 06/12/2026) : TOUTE la séance, de 20:00 New York
+  la veille à 20:00 (nuit, pré-ouverture, séance régulière, after-hours), datée
+  de son jour de bourse (cf. store.load_session_prices) ;
+- indices (SPX, NDX, VIX, VXN) : 09:30–16:00 New York, jours ouvrés.
+
+Deux lectures :
 
 - l'historique, depuis `data/prices/<SYMBOLE>/<date>.parquet` (heure de New York
   naïve sur disque, cf. scheduler._flush_bars), resservi avec `ts` en secondes
@@ -34,6 +41,8 @@ SYMBOLS = ("QQQ", "NDX", "SPX", "SPY", "VIX", "VXN")
 DIRS = {"VXN": "VXN_CALC"}
 NY = ZoneInfo("America/New_York")
 OPEN_MIN, CLOSE_MIN = 9 * 60 + 30, 16 * 60
+# Séance régulière d'abord : un jour sans aucune bougie 09:30-16:00 (férié, cotes
+# figées) n'est servi que s'il s'agit de la séance en cours (nuit avant l'ouverture).
 COLUMNS = ["ts", "open", "high", "low", "close"]
 FEED_INTERVAL_S = 0.5       # rythme du flux spot sans regroupement (cf. rtquote.spot_aggregation)
 BUILT_MAX = 64
@@ -41,11 +50,11 @@ BUILT_MAX = 64
 CLOSED_WAIT_S = 90.0
 
 # chemin -> (mtime_ns, taille, a des bougies de séance)
-_has_session: dict[Path, tuple[int, int, bool]] = {}
+_has_session: dict[tuple[str, str], tuple[tuple, bool]] = {}
 # chemin -> (ETag, parquet servi) ; le fichier du jour change toutes les 30 s
-_built: dict[Path, tuple[str, bytes]] = {}
+_built: dict[tuple[str, str], tuple[str, bytes]] = {}
 # chemin -> (signature, bougies de séance par minute), pour la clôture du flux
-_file_bars: dict[Path, tuple[tuple[int, int], dict]] = {}
+_file_bars: dict[tuple[str, str], tuple[tuple, dict]] = {}
 
 
 def _root(symbol: str) -> Path:
@@ -72,13 +81,14 @@ def _weekday(day: str) -> bool:
         return False
 
 
-def _session(df: pd.DataFrame) -> pd.DataFrame:
-    """Bougies de la séance cash, `ts` en secondes UTC (début de minute)."""
+def _session(df: pd.DataFrame, whole: bool = False) -> pd.DataFrame:
+    """Bougies de la séance, `ts` en secondes UTC (début de minute). `whole` :
+    toutes les bougies (séance 23/5 déjà recomposée), sinon 09:30-16:00."""
     if df.empty or not {"timestamp", *COLUMNS[1:]} <= set(df.columns):
         return pd.DataFrame(columns=COLUMNS)
     t = pd.to_datetime(df["timestamp"])
     minute = t.dt.hour * 60 + t.dt.minute
-    keep = (minute >= OPEN_MIN) & (minute < CLOSE_MIN)
+    keep = pd.Series(True, index=df.index) if whole else (minute >= OPEN_MIN) & (minute < CLOSE_MIN)
     ts = t[keep].dt.tz_localize(NY).dt.tz_convert("UTC").astype("datetime64[s, UTC]").astype("int64")
     out = df.loc[keep, COLUMNS[1:]].astype(float)
     out.insert(0, "ts", ts.values)
@@ -90,53 +100,112 @@ def _etag(path: Path) -> tuple[str, tuple[int, int]]:
     return f'"b{st.st_mtime_ns:x}-{st.st_size:x}"', (st.st_mtime_ns, st.st_size)
 
 
-def _day_has_session(path: Path) -> bool:
-    _, sig = _etag(path)
-    hit = _has_session.get(path)
-    if hit and hit[:2] == sig:
-        return hit[2]
+def _whole(symbol: str) -> bool:
+    return store.is_equity(symbol)
+
+
+def _paths(symbol: str, day: str) -> list[Path]:
+    """Fichiers calendaires qui composent la séance `day`."""
+    if not _whole(symbol):
+        return [_root(symbol) / f"{day}.parquet"]
+    prev = (pd.Timestamp(day) - pd.Timedelta(days=1)).strftime("%Y-%m-%d")
+    return [_root(symbol) / f"{prev}.parquet", _root(symbol) / f"{day}.parquet"]
+
+
+def _sig(paths: list[Path]) -> tuple:
+    out = []
+    for p in paths:
+        try:
+            st = p.stat()
+            out.append((st.st_mtime_ns, st.st_size))
+        except OSError:
+            out.append(None)
+    return tuple(out)
+
+
+def _raw(symbol: str, day: str) -> pd.DataFrame:
+    if _whole(symbol):
+        return store.load_session_prices(symbol, day)
+    return _read(_root(symbol) / f"{day}.parquet")
+
+
+def _current_day(symbol: str) -> str:
+    now = datetime.now(NY)
+    return store.equity_session_day(now) if _whole(symbol) else now.strftime("%Y-%m-%d")
+
+
+def _day_has_session(symbol: str, day: str) -> bool:
+    paths = _paths(symbol, day)
+    sig = _sig(paths)
+    key = (symbol, day)
+    hit = _has_session.get(key)
+    if hit and hit[0] == sig:
+        return hit[1]
     try:
-        ok = not _session(_read(path)).empty
+        raw = _raw(symbol, day)
+        if _whole(symbol):
+            ok = not raw.empty and (not _session(raw).empty or day == _current_day(symbol))
+        else:
+            ok = not _session(raw).empty
     except Exception:  # noqa: BLE001 — fichier illisible : séance absente, pas une erreur 500
         ok = False
-    _has_session[path] = (*sig, ok)
+    _has_session[key] = (sig, ok)
     return ok
 
 
 def available_days(symbol: str) -> list[str]:
-    """Séances cash disposant d'au moins une bougie ; week-ends et fériés absents."""
+    """Séances disposant d'au moins une bougie ; week-ends et fériés absents."""
     if symbol not in SYMBOLS or not _root(symbol).exists():
         return []
-    return sorted(p.stem for p in _root(symbol).glob("*.parquet")
-                  if _weekday(p.stem) and _day_has_session(p))
+    stems = {p.stem for p in _root(symbol).glob("*.parquet")}
+    if _whole(symbol):           # la séance du lendemain commence dans le fichier de la veille
+        stems |= {(pd.Timestamp(d) + pd.Timedelta(days=1)).strftime("%Y-%m-%d")
+                  for d in stems if _weekday_ok(d)}
+    return sorted(d for d in stems if _weekday(d) and _day_has_session(symbol, d))
 
 
-def session_file(symbol: str, day: str) -> Path | None:
-    path = _root(symbol) / f"{day}.parquet"
-    if symbol not in SYMBOLS or not _weekday(day) or not path.exists():
-        return None
-    return path if _day_has_session(path) else None
+def _weekday_ok(day: str) -> bool:
+    try:
+        pd.Timestamp(day)
+        return True
+    except ValueError:
+        return False
 
 
-def session_parquet(path: Path, matches) -> tuple[str, bytes | None]:
+def session_file(symbol: str, day: str) -> bool:
+    """La séance `day` de `symbol` est-elle servie ?"""
+    if symbol not in SYMBOLS or not _weekday(day):
+        return False
+    if not any(p.exists() for p in _paths(symbol, day)):
+        return False
+    return _day_has_session(symbol, day)
+
+
+def session_parquet(symbol: str, day: str, matches) -> tuple[str, bytes | None] | None:
     """(ETag, parquet de la séance), contenu à None si `matches(etag)` : le client
-    a déjà cette version."""
-    etag, _ = _etag(path)
+    a déjà cette version. None si la séance n'est pas servie."""
+    if not session_file(symbol, day):
+        return None
+    sig = _sig(_paths(symbol, day))
+    etag = '"b' + "-".join(f"{s[0]:x}.{s[1]:x}" if s else "0" for s in sig) + '"'
     if matches(etag):
         return etag, None
-    hit = _built.get(path)
+    key = (symbol, day)
+    hit = _built.get(key)
     if hit and hit[0] == etag:
         return hit
     buf = io.BytesIO()
-    _session(_read(path)).to_parquet(buf, index=False)
+    _session(_raw(symbol, day), whole=_whole(symbol)).to_parquet(buf, index=False)
     if len(_built) >= BUILT_MAX:
         _built.pop(next(iter(_built)))
-    _built[path] = (etag, buf.getvalue())
-    return _built[path]
+    _built[key] = (etag, buf.getvalue())
+    return _built[key]
 
 
-def in_session(minute: int) -> bool:
+def in_session(minute: int, symbol: str | None = None) -> bool:
     d = datetime.fromtimestamp(minute, NY)
+    if symbol is not None and _whole(symbol):
+        return _weekday(store.equity_session_day(d))
     return d.weekday() < 5 and OPEN_MIN <= d.hour * 60 + d.minute < CLOSE_MIN
 
 
@@ -150,13 +219,17 @@ def _event(symbol: str, bar, closed: bool) -> str:
 
 def _file_bar(symbol: str, minute: int):
     """Bougie `minute` telle que la capture l'a écrite, ou None si elle n'y est pas encore."""
-    path = _root(symbol) / f"{datetime.fromtimestamp(minute, NY):%Y-%m-%d}.parquet"
+    d = datetime.fromtimestamp(minute, NY)
+    day = store.equity_session_day(d) if _whole(symbol) else f"{d:%Y-%m-%d}"
     try:
-        _, sig = _etag(path)
-        hit = _file_bars.get(path)
+        sig = _sig(_paths(symbol, day))
+        if all(x is None for x in sig):
+            return None
+        key = (symbol, day)
+        hit = _file_bars.get(key)
         if not hit or hit[0] != sig:
-            df = _session(_read(path))
-            hit = _file_bars[path] = (sig, {int(r.ts): r for r in df.itertuples(index=False)})
+            df = _session(_raw(symbol, day), whole=_whole(symbol))
+            hit = _file_bars[key] = (sig, {int(r.ts): r for r in df.itertuples(index=False)})
     except Exception:  # noqa: BLE001 — fichier absent ou en cours de remplacement : on réessaiera
         return None
     r = hit[1].get(minute)
@@ -184,7 +257,7 @@ def bar_producer(symbol: str, quotes=QUOTES, clock=time.time, file_bar=_file_bar
         if done is not None and done.minute > last["closed_t"]:
             last["closed_t"] = done.minute
             # une bougie close ancienne (flux resté sans abonné) n'est pas renvoyée
-            if done.minute == current - 60 and in_session(done.minute):
+            if done.minute == current - 60 and in_session(done.minute, symbol):
                 pending.append(done)
         if pending:
             local = pending[0]
@@ -194,7 +267,7 @@ def bar_producer(symbol: str, quotes=QUOTES, clock=time.time, file_bar=_file_bar
             if bar is not None:
                 pending.pop(0)
                 return f"data: {_event(symbol, bar, True)}\n\n"
-        if cur is None or not in_session(cur.minute):
+        if cur is None or not in_session(cur.minute, symbol):
             return None
         j = _event(symbol, cur, False)
         if j == last["j"]:

@@ -50,8 +50,11 @@ combien des 32 constituants suivis (SMH, NVDA, AVGO, AMD, MU, TSM, AAPL, MSFT,
 AMZN, META, GOOGL, TSLA, COST, NFLX, PEP, ADBE, CSCO, AMAT, QCOM, TXN, INTU,
 ADP, BKNG, GILD, VRTX, AMGN, PANW, ISRG, CMCSA, HON, TMUS, LIN — top 30
 Nasdaq-100 par capitalisation, ajouté le 2026-09-30) sont en hausse vs leur
-clôture de la veille (dernière bougie à 16h00 New York ou avant, cf.
-« Horodatage des fichiers de prix »), avec les extrêmes. Ce n'est PAS du breadth de marché —
+clôture OFFICIELLE de la veille (16h00 New York : champ `prev_close` /
+`change_pct_vs_prev_close` de `/api/v1/<cle>/spot`, `reference` = `seance_23h`),
+avec les extrêmes. Depuis le 06/12/2026 les actions cotent la nuit (23/5) : le
+matin, ce chiffre inclut donc la séance de nuit — dis-le (« depuis la clôture
+d'hier 16h00 NY, nuit comprise »). Ce n'est PAS du breadth de marché —
 32 valeurs, pas 3 000 — et tu dois le présenter comme tel. Mais pour un
 scalpeur NQ, « les mégacaps confirment-elles ? » pese plus lourd que
 l'advance/decline du NYSE. Avec 32 noms, ne les liste pas tous dans le brief —
@@ -102,6 +105,9 @@ continue avec ce que tu as :
 champ `reference` : `seance_cme` = variation depuis l'ouverture de la séance
 CME (00:00 Paris), avec en plus `prev_close` / `change_pct_vs_prev_close`
 (clôture 23:00 Paris de la séance précédente) — c'est le cas de CL, GC, NQ, ES ;
+`seance_23h` = action ou ETF (QQQ, SPY, constituants) : ouverture de la séance
+à 20:00 ET la veille (02:00 Paris), `prev_close` = clôture officielle 16:00 ET
+(22:00 Paris) ;
 `jour_new_york` = variation depuis 00:00 ET (**06:00 Paris**), écris alors
 « depuis 06h00 Paris », jamais « depuis l'ouverture ». ⚠️ PAS `/summary` — ces 5 axes n'ont pas de chaîne d'options
 (`role="context"` dans `gex/config.py`), `/summary` renvoie systématiquement
@@ -206,9 +212,18 @@ n'est pas le cas, tu lis la mauvaise source : écris « overnight non
 disponible » plutôt qu'un chiffre faux. Donne **toujours l'heure de Paris du
 plus haut et du plus bas** : un mouvement de nuit qui manque saute alors aux yeux.
 
-Pour un sous-jacent cash (QQQ, SPX, constituants) : la clôture de la veille est
-la dernière bougie de `data/prices/<cle>/<veille NY>.parquet` à **16:00 ET ou
-avant** ; les bougies d'après 16:00 sont de l'after-hours.
+**Actions et ETF (QQQ, SPY, constituants) — 23/5 depuis le 06/12/2026.**
+Nasdaq et NYSE Arca cotent de 21:00 ET (03:00 Paris) à 20:00 ET, cinq jours sur
+sept ; la nuit, des ATS cotent déjà dès 20:00 ET. Le projet définit la séance
+d'un jour de bourse comme allant de **20:00 ET la veille à 20:00 ET** (02:00 →
+02:00 Paris en temps normal), datée du jour de bourse : celle qui s'ouvre le
+dimanche soir est celle du lundi. Les fichiers `data/prices/<cle>/` restent
+datés au jour calendaire de New York : la séance du jour J = bougies ≥ 20:00 du
+fichier J−1 + bougies < 20:00 du fichier J. Préfère `/api/v1/<cle>/spot`, qui
+fait déjà ce calcul. La **clôture de référence reste la clôture officielle de
+16:00 ET** (dernière bougie 15:59) ; les bougies d'après sont de
+l'after-hours puis la nuit suivante. SPX, NDX, VIX : inchangés (séance
+09:30-16:00, indice non calculé la nuit).
 
 Les créneaux de publication des modes `prebrief`, `ajustement` et
 `ajustement2` sont fixés en **heure de New York** (9h15, 9h45, 10h15-10h45

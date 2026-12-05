@@ -388,3 +388,33 @@ def test_spot_sans_ticks_garde_le_jour_new_york(monkeypatch, tmp_path):
         {"open": [80.0], "close": [80.5]}))
     body = _client().get("/api/v1/ZT/spot").get_json()
     assert body["reference"] == "jour_new_york" and "prev_close" not in body
+
+
+def test_spot_etf_seance_23h_et_cloture_officielle(tmp_path, monkeypatch):
+    """QQQ : séance de lundi 20:00 à mardi 20:00, variation depuis la clôture
+    officielle de 16:00 de la veille (pas la dernière bougie d'after-hours)."""
+    from datetime import datetime as dt
+    from gex import api, rtquote, store
+    from gex.config import SETTINGS
+    from gex.metrics import ET
+
+    monkeypatch.setattr(SETTINGS, "data_dir", tmp_path)
+    d = tmp_path / "prices" / "QQQ"
+    d.mkdir(parents=True)
+    row = lambda t, c: {"timestamp": pd.Timestamp(t), "open": c, "high": c, "low": c,  # noqa: E731
+                        "close": c, "source": "dxfeed"}
+    pd.DataFrame([row("2026-12-07 15:59", 700.0), row("2026-12-07 19:59", 702.0),
+                  row("2026-12-07 20:00", 703.0)]).to_parquet(d / "2026-12-07.parquet")
+    pd.DataFrame([row("2026-12-08 03:00", 707.0)]).to_parquet(d / "2026-12-08.parquet")
+    monkeypatch.setattr(rtquote, "credentials_present", lambda: False)
+
+    class _Now(dt):
+        @classmethod
+        def now(cls, tz=None):
+            return dt(2026, 12, 8, 3, 5, tzinfo=ET)
+    monkeypatch.setattr(api, "datetime", _Now)
+    body = _client().get("/api/v1/QQQ/spot").get_json()
+    assert body["reference"] == "seance_23h" and body["session"] == "2026-12-08"
+    assert body["open"] == 703.0 and body["open_time"].startswith("2026-12-07T20:00")
+    assert body["prev_close"] == 700.0 and body["prev_close_time"].startswith("2026-12-07T16:00")
+    assert body["spot"] == 707.0 and body["change_pct_vs_prev_close"] == pytest.approx(1.0)

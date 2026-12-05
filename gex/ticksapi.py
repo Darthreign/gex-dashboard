@@ -503,10 +503,10 @@ def register_ticks_api(server: Flask) -> None:
     @_route(server, "/api/v1/ticks/bars/<symbol>/<day>.parquet")
     def _bars_file(symbol, day):
         from . import cashbars
-        path = cashbars.session_file(symbol, day) if DAY_RE.match(day) else None
-        if path is None:
+        res = cashbars.session_parquet(symbol, day, _matches) if DAY_RE.match(day) else None
+        if res is None:
             return Response(status=404)
-        etag, data = cashbars.session_parquet(path, _matches)
+        etag, data = res
         headers = {"ETag": etag, "Cache-Control": "private, no-cache"}
         if data is None:
             return Response(status=304, headers=headers)

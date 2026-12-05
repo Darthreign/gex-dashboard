@@ -121,7 +121,7 @@ def test_vxn_servi_seulement_en_bougies_du_calcul_continu(tmp_path, monkeypatch)
     pd.DataFrame([row(10, 0, "live_dxfeed"), row(10, 15, "calc_dxfeed")]
                  ).to_parquet(d / "2026-11-27.parquet", index=False)
     assert cashbars.available_days("VXN") == ["2026-11-27"]      # jour à 15 min seulement : absent
-    _, data = cashbars.session_parquet(d / "2026-11-27.parquet", lambda e: False)
+    _, data = cashbars.session_parquet("VXN", "2026-11-27", lambda e: False)
     import io
     assert len(pd.read_parquet(io.BytesIO(data))) == 1          # le point de secours n'est pas servi
 

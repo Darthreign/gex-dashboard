@@ -145,7 +145,8 @@ def _session_context(symbol: str, day: str, rev_threshold: float | None = None) 
 
     from . import store
 
-    bars = store.load_prices(symbol, day)
+    equity = store.is_equity(symbol)
+    bars = store.load_session_prices(symbol, day)
     d = _date.fromisoformat(day)
     out = {"symbol": symbol, "date": day, "weekday": d.weekday(), "available": False}
     if bars is None or bars.empty:
@@ -161,11 +162,15 @@ def _session_context(symbol: str, day: str, rev_threshold: float | None = None) 
     probe = d
     for _ in range(20):
         probe -= timedelta(days=1)
-        prior = store.load_prices(symbol, probe.isoformat())
+        prior = store.load_session_prices(symbol, probe.isoformat())
         if prior is None or prior.empty:
             continue
         if prev_close is None:
-            prev_close = float(prior.sort_values("timestamp")["close"].iloc[-1])
+            # actions / ETF : clôture officielle de 16:00, pas la fin de l'after-hours
+            reg = store.regular_close(prior) if equity else None
+            if equity and reg is None:
+                continue
+            prev_close = reg[0] if reg else float(prior.sort_values("timestamp")["close"].iloc[-1])
         ranges.append(float(prior["high"].max() - prior["low"].min()))
         if len(ranges) >= 14:
             break
@@ -507,8 +512,11 @@ def register_api(app) -> None:
         from .rtquote import QUOTES, credentials_present
         symbol = symbol.upper()
         live = QUOTES.price(symbol) if credentials_present() else None
-        day = request.args.get("date") or datetime.now(ET).date().isoformat()
-        bars = store.load_prices(symbol, day)
+        equity = store.is_equity(symbol)
+        day = request.args.get("date") or (store.equity_session_day(datetime.now(ET)) if equity
+                                           else datetime.now(ET).date().isoformat())
+        # actions / ETF : séance 23/5 (20:00 la veille -> 20:00), cf. store.load_session_prices
+        bars = store.load_session_prices(symbol, day)
         open_ = float(bars["open"].iloc[0]) if not bars.empty else None
         spot = live if live is not None else (
             float(bars["close"].iloc[-1]) if not bars.empty else None)
@@ -528,6 +536,18 @@ def register_api(app) -> None:
                 pc = ref["prev_close"]
                 out["prev_close"] = round(pc, 4)
                 out["prev_close_time"] = datetime.fromtimestamp(ref["prev_close_ts"], ET).isoformat()
+                out["change_vs_prev_close"] = round(float(spot) - pc, 4)
+                out["change_pct_vs_prev_close"] = round((float(spot) - pc) / pc * 100, 3) if pc else None
+        elif equity:
+            out["reference"] = "seance_23h"         # ouverture = 20:00 ET la veille
+            out["session"] = day
+            if open_ is not None:
+                out["open_time"] = pd.Timestamp(bars["timestamp"].iloc[0]).tz_localize(ET).isoformat()
+            prev = store.previous_regular_close(symbol, day)
+            if prev:
+                _, pc, pts = prev
+                out["prev_close"] = round(pc, 4)          # clôture officielle 16:00
+                out["prev_close_time"] = (pts + pd.Timedelta(minutes=1)).tz_localize(ET).isoformat()
                 out["change_vs_prev_close"] = round(float(spot) - pc, 4)
                 out["change_pct_vs_prev_close"] = round((float(spot) - pc) / pc * 100, 3) if pc else None
         elif open_ is not None:

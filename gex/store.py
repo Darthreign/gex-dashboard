@@ -193,6 +193,14 @@ def append_prices(symbol: str, rows: list[dict], ts: datetime) -> Path:
     Le filtre d'export ne laisse passer que `source == "cboe"`, donc les
     oublier ici les rendrait partageables par défaut.
     """
+    # un lot à cheval sur minuit (New York) va dans deux fichiers, pas un seul
+    days = {f"{r['timestamp']:%Y-%m-%d}" for r in rows if hasattr(r.get("timestamp"), "strftime")}
+    if len(days) > 1:
+        last = None
+        for d in sorted(days):
+            last = append_prices(symbol, [r for r in rows if f"{r['timestamp']:%Y-%m-%d}" == d],
+                                 next(r["timestamp"] for r in rows if f"{r['timestamp']:%Y-%m-%d}" == d))
+        return last
     path = _ensure(SETTINGS.data_dir / "prices" / symbol / f"{ts:%Y-%m-%d}.parquet")
     with _lock_for(path):
         new = pd.DataFrame(rows)
@@ -245,12 +253,22 @@ def previous_close_spot(symbol: str, day: str | None = None) -> float | None:
         # « clôture » était le dernier relevé de la nuit (QQQ à 659,35 à 23h58
         # le 03/12 pour une clôture à 671,9).
         minute = ts.dt.hour * 60 + ts.dt.minute
-        keep &= (minute >= SESSION_SPOT_MIN[0]) & (minute <= SESSION_SPOT_MIN[1])
+        lo, hi = session_spot_window(symbol)
+        # jours ouvrés seulement : le samedi, la chaîne est relevée à un cours
+        # figé (QQQ à 647,56 le 05/12/2026 pour une clôture vendredi à 654,8)
+        keep &= (minute >= lo) & (minute <= hi) & (ts.dt.day_of_week < 5)
     prev = h[keep].sort_values("timestamp", kind="stable")
     return float(prev["spot"].iloc[-1]) if not prev.empty else None
 
 
 SESSION_SPOT_MIN = (9 * 60 + 30, 16 * 60 + 15)   # minutes de New York, clôture + dernier relevé
+# ETF : cotés après 16:00 (after-hours, puis nuit en 23/5) ; un relevé de 16:05
+# n'est plus la clôture. Seule la minute 16:00 est gardée après la cloche.
+EQUITY_SPOT_MIN = (9 * 60 + 30, 16 * 60)
+
+
+def session_spot_window(symbol: str) -> tuple[int, int]:
+    return EQUITY_SPOT_MIN if is_equity(symbol) else SESSION_SPOT_MIN
 
 
 def _session_close_path() -> Path:
@@ -301,13 +319,85 @@ def last_session_spot(symbol: str) -> float | None:
         return close[1] if close else None
     ts = pd.to_datetime(h["timestamp"])
     minute = ts.dt.hour * 60 + ts.dt.minute
-    ok = h[(minute >= SESSION_SPOT_MIN[0]) & (minute <= SESSION_SPOT_MIN[1]) & (ts.dt.day_of_week < 5)]
+    lo, hi = session_spot_window(symbol)
+    ok = h[(minute >= lo) & (minute <= hi) & (ts.dt.day_of_week < 5)]
     if ok.empty:
         return close[1] if close else None
     last = ok.sort_values("timestamp", kind="stable").iloc[-1]
     if close and pd.Timestamp(f"{close[0]} 16:00") >= pd.Timestamp(last["timestamp"]):
         return close[1]
     return float(last["spot"])
+
+
+# --- Séances des actions et ETF (23/5 depuis le 06/12/2026) ------------------
+# Une séance va de son ouverture à sa clôture : de 20:00 New York la veille
+# (séance de nuit : ATS dès 20:00, Nasdaq / NYSE Arca à partir de 21:00 depuis
+# le 06/12/2026) jusqu'à 20:00 (fin de l'after-hours). La séance porte la date
+# de son jour de bourse : celle qui s'ouvre dimanche 20:00 est celle du lundi.
+# La clôture de référence reste la clôture officielle de 16:00.
+# Les fichiers data/prices restent datés au jour calendaire de New York ;
+# `load_session_prices` recompose la séance à la lecture.
+EQUITY_SESSION_START_H = 20
+REGULAR_MIN = (9 * 60 + 30, 16 * 60)          # séance régulière, minutes de New York
+
+
+def is_equity(symbol: str) -> bool:
+    """Action ou ETF coté en 23/5 : SPY, QQQ et les constituants suivis."""
+    from .config import UNDERLYINGS
+    u = UNDERLYINGS.get(symbol)
+    return symbol in ("SPY", "QQQ") or (u is not None and u.role == "constituent")
+
+
+def equity_session_day(ts_et: datetime) -> str:
+    """Jour de bourse d'un instant (heure de New York, avec ou sans fuseau)."""
+    from datetime import timedelta
+    return (ts_et + timedelta(hours=24 - EQUITY_SESSION_START_H)).strftime("%Y-%m-%d")
+
+
+def load_session_prices(symbol: str, day: str) -> pd.DataFrame:
+    """Bougies 1 min de la séance `day`. Actions / ETF : de 20:00 la veille à
+    20:00, recomposées depuis deux fichiers calendaires ; autres symboles : le
+    fichier du jour tel quel."""
+    if not is_equity(symbol):
+        return load_prices(symbol, day)
+    prev = (pd.Timestamp(day) - pd.Timedelta(days=1)).strftime("%Y-%m-%d")
+    parts = []
+    for d, evening in ((prev, True), (day, False)):
+        df = load_prices(symbol, d)
+        if df.empty or "timestamp" not in df:
+            continue
+        h = pd.to_datetime(df["timestamp"]).dt.hour
+        parts.append(df[(h >= EQUITY_SESSION_START_H) if evening else (h < EQUITY_SESSION_START_H)])
+    parts = [p for p in parts if not p.empty]
+    if not parts:
+        return pd.DataFrame()
+    out = pd.concat(parts, ignore_index=True)
+    return out.sort_values("timestamp", kind="stable").reset_index(drop=True)
+
+
+def regular_close(bars: pd.DataFrame) -> tuple[float, pd.Timestamp] | None:
+    """(clôture officielle, minute) : close de la dernière bougie de la séance
+    régulière (15:59, qui se clôt à 16:00). None sans bougie régulière."""
+    if bars is None or bars.empty:
+        return None
+    ts = pd.to_datetime(bars["timestamp"])
+    m = ts.dt.hour * 60 + ts.dt.minute
+    reg = bars[(m >= REGULAR_MIN[0]) & (m < REGULAR_MIN[1])]
+    if reg.empty:
+        return None
+    reg = reg.sort_values("timestamp", kind="stable")
+    return float(reg["close"].iloc[-1]), pd.Timestamp(reg["timestamp"].iloc[-1])
+
+
+def previous_regular_close(symbol: str, day: str, lookback: int = 10):
+    """Clôture officielle de la dernière séance antérieure à `day` qui en a une."""
+    d = pd.Timestamp(day)
+    for i in range(1, lookback + 1):
+        prev = (d - pd.Timedelta(days=i)).strftime("%Y-%m-%d")
+        hit = regular_close(load_session_prices(symbol, prev))
+        if hit:
+            return prev, *hit
+    return None
 
 
 def price_days(symbol: str) -> list[str]:

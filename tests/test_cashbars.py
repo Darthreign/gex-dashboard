@@ -156,7 +156,8 @@ def test_cloture_lue_dans_le_vrai_fichier(tmp_path, monkeypatch):
 
 def test_hors_seance_ou_bougie_close_ancienne_rien_n_est_emis():
     q = RealtimeQuotes()
-    soir = int(pd.Timestamp("2026-11-10 18:00", tz="America/New_York").timestamp())
+    # samedi : marché fermé (18:00 en semaine est désormais dans la séance 23/5 de QQQ)
+    soir = int(pd.Timestamp("2026-11-14 18:00", tz="America/New_York").timestamp())
     q._accumulate("QQQ", 687.0, soir)
     assert _producer(q, [soir + 5])() is None
     q2 = RealtimeQuotes()
@@ -271,7 +272,8 @@ def _history(rows):
 def test_dernier_spot_de_seance_ignore_les_releves_hors_seance(monkeypatch):
     from gex import store
     h = _history([("2026-11-10 15:59:00", 675.4), ("2026-11-11 05:39:00", 680.0),
-                  ("2026-11-11 16:09:00", 690.03), ("2026-11-11 17:05:00", 690.25)])
+                  ("2026-11-11 16:00:20", 690.03), ("2026-11-11 16:09:00", 690.1),   # 16:09 : after-hours
+                  ("2026-11-11 17:05:00", 690.25)])
     monkeypatch.setattr(store, "load_history", lambda symbol=None: h)
     assert store.last_session_spot("QQQ") == 690.03
     # avant l'ouverture du lendemain : toujours la dernière clôture
@@ -320,3 +322,49 @@ def test_collecte_forcee_avant_l_ouverture():
     assert job.func is scheduler.pull_all and job.kwargs == {"force": True}
     fields = {f.name: str(f) for f in job.trigger.fields}
     assert (fields["day_of_week"], fields["hour"], fields["minute"]) == ("mon-fri", "8", "0")
+
+
+def test_seance_23h_de_qqq_recomposee_sur_deux_fichiers(env):
+    """QQQ en 23/5 : la séance du mardi va de lundi 20:00 à mardi 20:00, toutes
+    bougies servies ; SPX reste borné à 09:30-16:00."""
+    client, root = env
+    _write(root, "QQQ", "2026-12-07", ["09:30", "15:59", "19:59", "20:00", "23:30"])   # lundi
+    _write(root, "QQQ", "2026-12-08", ["03:00", "09:30", "19:59", "20:30"])            # mardi
+    days = client.get("/api/v1/ticks/bars/QQQ/days", headers=AUTH).get_json()["days"]
+    assert "2026-12-07" in days and "2026-12-08" in days
+    df = pd.read_parquet(io.BytesIO(
+        client.get("/api/v1/ticks/bars/QQQ/2026-12-08.parquet", headers=AUTH).data))
+    ny = lambda s: int(pd.Timestamp(s, tz="America/New_York").timestamp())  # noqa: E731
+    assert df["ts"].tolist() == [ny("2026-12-07 20:00"), ny("2026-12-07 23:30"), ny("2026-12-08 03:00"),
+                                 ny("2026-12-08 09:30"), ny("2026-12-08 19:59")]
+    _write(root, "SPX", "2026-12-08", ["03:00", "09:30", "17:00"])
+    spx = pd.read_parquet(io.BytesIO(
+        client.get("/api/v1/ticks/bars/SPX/2026-12-08.parquet", headers=AUTH).data))
+    assert spx["ts"].tolist() == [ny("2026-12-08 09:30")]
+
+
+def test_bougie_de_nuit_emise_pour_qqq_pas_pour_spx():
+    nuit = int(pd.Timestamp("2026-12-08 02:00", tz="America/New_York").timestamp())
+    assert cashbars.in_session(nuit, "QQQ") and not cashbars.in_session(nuit, "SPX")
+    dimanche = int(pd.Timestamp("2026-12-06 21:00", tz="America/New_York").timestamp())
+    assert cashbars.in_session(dimanche, "QQQ")                 # séance du lundi
+    vendredi_soir = int(pd.Timestamp("2026-12-11 20:30", tz="America/New_York").timestamp())
+    assert not cashbars.in_session(vendredi_soir, "QQQ")        # séance du samedi : n'existe pas
+
+
+def test_cloture_officielle_a_16h():
+    from gex import store
+    bars = pd.DataFrame({"timestamp": pd.to_datetime(["2026-12-07 15:58", "2026-12-07 15:59",
+                                                      "2026-12-07 16:00", "2026-12-07 19:00"]),
+                         "close": [1.0, 2.0, 3.0, 4.0]})
+    assert store.regular_close(bars)[0] == 2.0
+    assert store.equity_session_day(datetime(2026, 12, 6, 21, 0)) == "2026-12-07"
+    assert store.equity_session_day(datetime(2026, 12, 7, 19, 59)) == "2026-12-07"
+
+
+def test_cloture_de_reference_ignore_le_samedi(monkeypatch):
+    from gex import store
+    h = _history([("2026-12-04 15:58:44", 655.73), ("2026-12-04 16:01:45", 653.8),
+                  ("2026-12-05 13:16:10", 647.56)])
+    monkeypatch.setattr(store, "load_history", lambda symbol=None: h)
+    assert store.previous_close_spot("QQQ", "2026-12-07") == 655.73
