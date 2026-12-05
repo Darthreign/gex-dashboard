@@ -515,6 +515,11 @@ def register_api(app) -> None:
         equity = store.is_equity(symbol)
         day = request.args.get("date") or (store.equity_session_day(datetime.now(ET)) if equity
                                            else datetime.now(ET).date().isoformat())
+        if equity and not request.args.get("date"):
+            # week-end : pas de séance ; on se place sur la prochaine (lundi),
+            # dont la référence est la clôture de vendredi 16:00
+            while pd.Timestamp(day).weekday() >= 5:
+                day = (pd.Timestamp(day) + pd.Timedelta(days=1)).strftime("%Y-%m-%d")
         # actions / ETF : séance 23/5 (20:00 la veille -> 20:00), cf. store.load_session_prices
         bars = store.load_session_prices(symbol, day)
         open_ = float(bars["open"].iloc[0]) if not bars.empty else None

@@ -418,3 +418,28 @@ def test_spot_etf_seance_23h_et_cloture_officielle(tmp_path, monkeypatch):
     assert body["open"] == 703.0 and body["open_time"].startswith("2026-12-07T20:00")
     assert body["prev_close"] == 700.0 and body["prev_close_time"].startswith("2026-12-07T16:00")
     assert body["spot"] == 707.0 and body["change_pct_vs_prev_close"] == pytest.approx(1.0)
+
+
+def test_spot_etf_le_week_end_vise_la_seance_de_lundi(tmp_path, monkeypatch):
+    from datetime import datetime as dt
+    from gex import api, rtquote
+    from gex.config import SETTINGS
+    from gex.metrics import ET
+
+    monkeypatch.setattr(SETTINGS, "data_dir", tmp_path)
+    d = tmp_path / "prices" / "QQQ"
+    d.mkdir(parents=True)
+    row = lambda t, c: {"timestamp": pd.Timestamp(t), "open": c, "high": c, "low": c,  # noqa: E731
+                        "close": c, "source": "dxfeed"}
+    pd.DataFrame([row("2026-12-04 15:59", 654.785), row("2026-12-04 18:38", 649.55)]
+                 ).to_parquet(d / "2026-12-04.parquet")
+    pd.DataFrame([row("2026-12-05 07:51", 647.56)]).to_parquet(d / "2026-12-05.parquet")
+    monkeypatch.setattr(rtquote, "credentials_present", lambda: False)
+
+    class _Now(dt):
+        @classmethod
+        def now(cls, tz=None):
+            return dt(2026, 12, 5, 13, 0, tzinfo=ET)
+    monkeypatch.setattr(api, "datetime", _Now)
+    r = _client().get("/api/v1/QQQ/spot")
+    assert r.status_code == 404            # séance de lundi pas encore ouverte, rien à coter
