@@ -3147,7 +3147,7 @@ def scalp_feed_linked(symbol: str, underlying: str) -> dict | None:
     xf, ratio, mode = _transform_for(underlying, symbol)
     if mode == "native":
         return None
-    live = market_is_open()
+    live = market_is_open() or (mode == "ratio" and etf_live_ratio(underlying, symbol) is not None)
 
     notio = _feed_notional(underlying)      # monnaie du sous-jacent, non convertie
 
@@ -3862,8 +3862,47 @@ def _transform_for(symbol: str, scale_key: str | None):
                 spots[u.key] = idx
                 bases[u.key] = fut - idx
 
+    else:
+        # Hors séance cash, un ETF (QQQ, SPY) cote quand même (23/5 depuis le
+        # 06/12/2026) alors que l'indice reste figé : le ratio « NDX figé +
+        # basis » / « QQQ du moment » portait tout le mouvement de nuit du QQQ
+        # (75 pts sur NQ le 08/12). Les deux prix live, pris au même instant.
+        live = etf_live_ratio(symbol, scale_key)
+        if live is not None:
+            return (lambda x: x * live), live, "ratio"
+
     target = scales.scale_by_key(scale_key) if scale_key else None
     return scales.transform(symbol, target, spots, bases)
+
+
+ETF_QUOTE_FRESH_S = 120.0
+
+
+def _fresh_price(key: str) -> float | None:
+    """Prix dxFeed de `key` s'il a été mis à jour il y a moins de ETF_QUOTE_FRESH_S."""
+    with QUOTES.lock:
+        t = QUOTES.ticks.get(key)
+        if t is None or not t.ts or time.time() - t.ts > ETF_QUOTE_FRESH_S:
+            return None
+        return t.price
+
+
+def etf_live_ratio(symbol: str, scale_key: str | None) -> float | None:
+    """Ratio future / ETF sur deux cotations temps réel simultanées, quand
+    l'ETF cote hors séance cash (séance 23/5 en semaine) ; None sinon, et
+    toujours None pour un indice (sa base figée hors séance est voulue)."""
+    u = UNDERLYINGS.get(symbol)
+    if u is None or u.future or not store.is_equity(symbol) or not scale_key:
+        return None
+    target = scales.scale_by_key(scale_key)
+    if target is None or not target.is_future:
+        return None
+    if datetime.strptime(store.equity_session_day(datetime.now(ET)), "%Y-%m-%d").weekday() >= 5:
+        return None
+    etf, fut = _fresh_price(symbol), _fresh_price(target.key)
+    if not etf or not fut:
+        return None
+    return fut / etf
 
 
 def _scale_note(lang: str, symbol: str, scale_key: str | None,
