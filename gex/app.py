@@ -1723,7 +1723,8 @@ def scalp_head(symbol: str, lang: str, ctx: dict, spot: float) -> html.Div:
     ])
 
 
-_SC_KIND_COLOR = {"cw": "cw", "ps": "ps", "zg": "zg", "hvl": "hvl", "d1": "d1", "gex": "lvl"}
+_SC_KIND_COLOR = {"cw": "cw", "ps": "ps", "zg": "zg", "hvl": "hvl", "d1": "d1", "gex": "lvl",
+                  "mp": "muted"}
 
 
 def rung_color(r) -> str:
@@ -3127,7 +3128,21 @@ def _linked_native(underlying: str) -> dict | None:
         if not res["levels"].empty:
             labels = wall_labels(res["levels"])
             walls = [(labels[lv.strike], lv.strike, lv.gex) for lv in res["levels"].itertuples()]
-        return scalp.build_ladder(underlying, snap.spot, zg, hvl, res["keys"], walls)
+        b_zg, b_hvl = zg, hvl
+        if bucket != "Tout":
+            # Flip et HVL du périmètre, comme les murs (08/12/2026 : le sélecteur
+            # 0DTE de Squirrel X montrait le flip toutes échéances).
+            sub = metrics.select_bucket(df, bucket, datetime.now(ET).date())
+            b_zg = metrics.zero_gamma(sub, snap.spot) if not sub.empty else None
+            b_hvl = metrics.zero_gamma(sub, snap.spot, weight_col="volume") if not sub.empty else None
+        rungs = scalp.build_ladder(underlying, snap.spot, b_zg, b_hvl, res["keys"], walls)
+        mp = res["keys"].get("max_pain")
+        if mp is not None:
+            # Réservé au flux lié (Squirrel X) : /scalp n'affiche pas le max pain.
+            rungs.append(scalp.Rung("Max Pain", float(mp), "mp", None, float(mp) - snap.spot,
+                                    abs(float(mp) - snap.spot) <= scalp.near_threshold(underlying)))
+            rungs.sort(key=lambda r: (-r.price, r.name))
+        return rungs
     native = {"as_of": _scalp_as_of(underlying), "levels": ladder("Tout"), "levels_0dte": ladder("0DTE")}
     _LINKED_NATIVE[underlying] = (now, snap.fetched_at, native)
     return native
