@@ -3104,6 +3104,7 @@ LINKED_FEED_INTERVAL_S = 15.0
 # 05/10/2026 : jamais par client, jamais plus souvent que ceci.
 LINKED_NATIVE_TTL_S = 60.0
 _LINKED_NATIVE: dict[str, tuple[float, object, dict]] = {}
+_LINKED_FLIPS: dict[str, tuple] = {}   # (fetched_at, hvl, flips 0DTE)
 
 
 def _bucket_flips(df: pd.DataFrame, spot: float, bucket: str) -> tuple[float | None, float | None]:
@@ -3142,12 +3143,20 @@ def _linked_native(underlying: str) -> dict | None:
         return None
     now = time.time()
     hit = _LINKED_NATIVE.get(underlying)
-    if hit and (hit[1] == snap.fetched_at or now - hit[0] < LINKED_NATIVE_TTL_S):
+    # Recalcul au plus toutes les TTL secondes, même sans nouvelle chaîne : la
+    # nuit, le côté des murs suit le future (side_spot, 09/12/2026). Les flips,
+    # coûteux et indépendants du côté, ne se recalculent qu'à une chaîne neuve.
+    if hit and now - hit[0] < LINKED_NATIVE_TTL_S:
         return hit[2]
     ref = ref_spot(underlying, snap.spot)
     side_px = side_spot(underlying, snap.spot)
+    fl = _LINKED_FLIPS.get(underlying)
+    if fl is None or fl[0] != snap.fetched_at:
+        fl = (snap.fetched_at, metrics.zero_gamma(df, snap.spot, weight_col="volume"),
+              _bucket_flips(df, snap.spot, "0DTE"))
+        _LINKED_FLIPS[underlying] = fl
     zg = summary.zero_gamma if summary else None
-    hvl = metrics.zero_gamma(df, snap.spot, weight_col="volume")
+    hvl = fl[1]
 
     def ladder(bucket):
         try:
@@ -3158,7 +3167,7 @@ def _linked_native(underlying: str) -> dict | None:
         if not res["levels"].empty:
             labels = wall_labels(res["levels"])
             walls = [(labels[lv.strike], lv.strike, lv.gex) for lv in res["levels"].itertuples()]
-        b_zg, b_hvl = (zg, hvl) if bucket == "Tout" else _bucket_flips(df, snap.spot, bucket)
+        b_zg, b_hvl = (zg, hvl) if bucket == "Tout" else fl[2]
         return _with_max_pain(underlying, snap.spot, res["keys"],
                               scalp.build_ladder(underlying, snap.spot, b_zg, b_hvl,
                                                  res["keys"], walls))
@@ -3992,16 +4001,48 @@ def ref_spot(symbol: str, fallback: float) -> float:
     return store.previous_close_spot(symbol) or fallback
 
 
+# Future qui donne le prix de nuit d'un sous-jacent (côté des murs hors séance).
+NIGHT_FUTURE = {"NQ": "NQ", "QQQ": "NQ", "NDX": "NQ", "ES": "ES", "SPX": "ES", "SPY": "ES"}
+
+
+def night_spot(symbol: str) -> float | None:
+    """Prix de `symbol` hors séance cash, dans SES unités : le future en direct
+    (NQ, ES) ; pour un ETF, sa cotation 23/5 si elle est fraîche ; sinon le
+    future ramené dans les unités du sous-jacent par la conversion du graphique
+    (basis figé pour l'indice, ratio pour l'ETF). None si rien d'exploitable."""
+    fut = NIGHT_FUTURE.get(symbol)
+    if fut is None:
+        return None
+    if store.is_equity(symbol):
+        px = _fresh_price(symbol)
+        if px:
+            return px
+    # dernier prix connu du future, même ancien : le week-end ou pendant la
+    # pause CME, celui de vendredi / 17:00 vaut mieux que la clôture cash
+    f = QUOTES.price(fut)
+    if not f:
+        return None
+    if symbol == fut:
+        return f
+    xf, ratio, mode = _transform_for(symbol, fut)
+    if mode == "basis":
+        return f - xf(0.0)
+    if mode == "ratio" and ratio:
+        return f / ratio
+    return None
+
+
 def side_spot(symbol: str, spot: float) -> float:
     """Spot qui décide du CÔTÉ des murs (résistance au-dessus, support en dessous).
 
-    En séance cash : le spot courant. Hors séance : le dernier spot relevé en
-    séance, donc la clôture du JOUR dès 16:00 — et non celle de la veille, qui
-    laissait un Call Wall sous le cours jusqu'au changement de date. Les
-    mouvements de nuit ne comptent pas : le plan reste bâti sur la clôture."""
+    En séance cash : le spot courant. Hors séance : le prix de nuit
+    (`night_spot`, demande du 09/12/2026 : Squirrel X affiche les niveaux 23/24,
+    un Put Support resté au-dessus d'un NQ descendu la nuit n'avait plus de
+    sens). À défaut, le dernier spot relevé en séance (clôture du jour). La
+    MAGNITUDE des murs reste à la clôture (`ref_spot`)."""
     if market_is_open():
         return spot
-    return store.last_session_spot(symbol) or ref_spot(symbol, spot)
+    return night_spot(symbol) or store.last_session_spot(symbol) or ref_spot(symbol, spot)
 
 
 def live_spot(symbol: str, fallback: float) -> tuple[float, bool]:
@@ -6602,10 +6643,8 @@ def create_app() -> Dash:
         note = _scale_note(lang, symbol, unit, ratio, mode)
         rev = f"{symbol}-{bucket}-{window}-{unit}"
         ref = ref_spot(symbol, snap.spot)
-        # Le côté où chercher résistance et support suit le marché EN SÉANCE
-        # seulement. Hors séance, un gap de futures invaliderait des murs avant
-        # même l'ouverture du cash : le prix de référence reste alors celui de
-        # la clôture, qui est l'état sur lequel le plan a été bâti.
+        # Le côté où chercher résistance et support suit le prix, la nuit
+        # compris (cf. side_spot, 09/12/2026).
         side_px = side_spot(symbol, snap.spot)
         # Source UNIQUE des niveaux (cf. metrics.compute_levels) : murs classés au
         # spot structurel (clôture veille), côté au spot live, périmètre = bucket.

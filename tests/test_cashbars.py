@@ -290,7 +290,10 @@ def test_cote_des_murs_en_seance_et_hors_seance(monkeypatch):
     monkeypatch.setattr(app, "market_is_open", lambda: True)
     assert app.side_spot("QQQ", 688.0) == 688.0            # séance : spot courant
     monkeypatch.setattr(app, "market_is_open", lambda: False)
-    assert app.side_spot("QQQ", 688.0) == 690.03           # fermé : clôture du jour
+    monkeypatch.setattr(app, "night_spot", lambda s: 681.2)
+    assert app.side_spot("QQQ", 688.0) == 681.2            # fermé : prix de nuit (09/12/2026)
+    monkeypatch.setattr(app, "night_spot", lambda s: None)
+    assert app.side_spot("QQQ", 688.0) == 690.03           # sans prix de nuit : clôture du jour
     monkeypatch.setattr(store, "last_session_spot", lambda s: None)
     assert app.side_spot("QQQ", 688.0) == 675.4            # sans relevé : ancienne référence
 
@@ -368,3 +371,21 @@ def test_cloture_de_reference_ignore_le_samedi(monkeypatch):
                   ("2026-12-05 13:16:10", 647.56)])
     monkeypatch.setattr(store, "load_history", lambda symbol=None: h)
     assert store.previous_close_spot("QQQ", "2026-12-07") == 655.73
+
+
+def test_prix_de_nuit_par_le_future(monkeypatch):
+    """Hors séance : future direct, ETF frais sinon future converti, indice par
+    le basis figé (09/12/2026)."""
+    from gex import app
+    monkeypatch.setattr(app.QUOTES, "price", lambda k: {"NQ": 26490.0}.get(k))
+    monkeypatch.setattr(app, "_fresh_price", lambda k: None)
+    monkeypatch.setattr(app, "_transform_for", lambda s, f: {
+        "NDX": ((lambda x: x + 25.0), 1.0, "basis"),
+        "QQQ": ((lambda x: x * 41.0), 41.0, "ratio")}[s])
+    assert app.night_spot("NQ") == 26490.0
+    assert app.night_spot("NDX") == 26465.0
+    assert app.night_spot("QQQ") == pytest.approx(26490.0 / 41.0)
+    monkeypatch.setattr(app, "_fresh_price", lambda k: 645.5 if k == "QQQ" else None)
+    assert app.night_spot("QQQ") == 645.5                  # ETF 23/5 frais : son propre prix
+    assert app.night_spot("ES") is None                     # pas de cotation : repli
+    assert app.night_spot("VIX") is None

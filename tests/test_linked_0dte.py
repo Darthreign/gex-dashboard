@@ -29,6 +29,7 @@ def linked(monkeypatch):
     monkeypatch.setattr(app, "datetime", type("D", (datetime,), {
         "now": classmethod(lambda cls, tz=None: datetime(2026, 12, 8, 10, 30, tzinfo=tz))}))
     app._LINKED_NATIVE.clear()
+    app._LINKED_FLIPS.clear()
     return df, spot, st.summary.zero_gamma
 
 
