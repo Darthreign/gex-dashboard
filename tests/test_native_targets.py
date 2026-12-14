@@ -112,9 +112,12 @@ def test_pull_native_options_cache_frais_evite_la_collecte_live(tmp_path, monkey
                         lambda code, **kw: called.append(code) or _native_chain())
 
     now = datetime.now(ET)
+    wide = _native_chain()                  # une collecte LARGE : échéances à 10 jours
+    wide["expiry"] = now.date() + timedelta(days=10)
+    monkeypatch.setattr(scheduler, "_WIDE", {})
     fresh_ts = now - timedelta(seconds=60)
-    store.save_snapshot("NQ", _native_chain(), fresh_ts)
-    store.save_snapshot("ES", _native_chain(), fresh_ts)
+    store.save_snapshot("NQ", wide, fresh_ts)
+    store.save_snapshot("ES", wide, fresh_ts)
 
     scheduler.pull_native_options()
 

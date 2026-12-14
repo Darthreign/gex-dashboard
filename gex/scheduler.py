@@ -272,6 +272,43 @@ def _seed_native_state(code: str, df: pd.DataFrame, ts: datetime) -> SummaryMetr
     return summary
 
 
+# Dernière chaîne LARGE (14 j) de NQ / ES : ses échéances lointaines complètent
+# chaque collecte rapide (cf. with_far_expiries).
+_WIDE: dict[str, tuple[pd.DataFrame, datetime]] = {}
+# Du vendredi 14h au dimanche 18h30, plus une marge : au-delà, on n'en veut plus.
+WIDE_MAX_AGE = timedelta(days=4)
+
+
+def _is_wide(df: pd.DataFrame, now_et: datetime) -> bool:
+    """Vrai si la chaîne va au-delà de la fenêtre de la collecte rapide."""
+    return bool(df["expiry"].max() > futopt._trading_day_horizon(
+        futopt.FAST_TRADING_DAYS, now_et))
+
+
+def with_far_expiries(fast: pd.DataFrame, wide: tuple[pd.DataFrame, datetime] | None,
+                      now_et: datetime) -> pd.DataFrame:
+    """Collecte rapide complétée des échéances plus lointaines de la dernière
+    collecte large (14/12/2026 : « Tout » ne portait que sur ~2 jours de bourse
+    pour NQ/ES, contre 14 jours pour les indices).
+
+    OI et IV lointains restent ceux de la collecte large ; temps restant, gamma,
+    delta, GEX et DEX sont recalculés au spot de la collecte rapide. Leur volume
+    est remis à zéro dès que la séance CME a changé : celui de la veille
+    fausserait le HVL du jour."""
+    if wide is None:
+        return fast
+    df, ts = wide
+    if not timedelta(0) <= now_et - ts <= WIDE_MAX_AGE:
+        return fast
+    far = df[df["expiry"] > fast["expiry"].max()]
+    if far.empty:
+        return fast
+    far = futopt.reprice_native(far.reset_index(drop=True), float(fast["spot"].iloc[0]), now_et)
+    if (ts + timedelta(hours=6)).date() != (now_et + timedelta(hours=6)).date():
+        far["volume"] = 0.0
+    return pd.concat([fast, far], ignore_index=True)
+
+
 def pull_native_options() -> None:
     """Chaînes d'options natives NQ et ES — FENÊTRE LARGE (14 j calendaires,
     cf. futopt.DEFAULT_MAX_DAYS) : construit, met à jour STATE, et persiste
@@ -304,7 +341,9 @@ def pull_native_options() -> None:
         if cached is not None:
             df_cached, ts = cached
             age_s = (datetime.now(ET) - ts.replace(tzinfo=ET)).total_seconds()
-            if 0 <= age_s < NATIVE_CACHE_FRESH_S:
+            # un snapshot de la collecte rapide (15h36) ne remplace pas la large
+            if 0 <= age_s < NATIVE_CACHE_FRESH_S and _is_wide(df_cached, ts.replace(tzinfo=ET)):
+                _WIDE[code] = (df_cached, ts.replace(tzinfo=ET))
                 _seed_native_state(code, df_cached, ts.replace(tzinfo=ET))
                 log.info("%s (natif) : cache de %.0f s, collecte live sautée",
                          code, age_s)
@@ -314,6 +353,7 @@ def pull_native_options() -> None:
             if df is None or df.empty:
                 continue
             now = datetime.now(ET)
+            _WIDE[code] = (df, now)
             store.save_snapshot(code, df, now)
             summary = _seed_native_state(code, df, now)
             store.append_history(summary.as_row())
@@ -357,10 +397,9 @@ def pull_native_options_fast(persist: bool = False) -> None:
     VERSIONNÉ dans data/.gitignore) — `pull_native_options` reste la seule
     source archivée, à sa cadence basse.
 
-    Effet de bord accepté : entre deux passages de `pull_native_options`,
-    les vues NQ/ES qui lisent STATE (niveaux, murs, heatmap) ne voient plus
-    que la fenêtre 0DTE/1DTE — un mur d'OPEX mensuel au-delà de cette fenêtre
-    n'apparaît que juste après le pull large, pas en continu.
+    STATE reçoit aussi les échéances lointaines de la dernière collecte large,
+    réévaluées au spot du moment (`with_far_expiries`) : « Tout » couvre 14 j en
+    continu. Le snapshot de 15h36 (`persist`) reste, lui, la fenêtre resserrée.
     """
     if not credentials_present():
         return
@@ -372,10 +411,13 @@ def pull_native_options_fast(persist: bool = False) -> None:
             now = datetime.now(ET)
             if persist:
                 store.save_snapshot(code, df, now)
+            n_fast = len(df)
+            df = with_far_expiries(df, _WIDE.get(code), now)
             summary = _seed_native_state(code, df, now)
-            log.info("%s (natif, rapide%s) pull ok — spot=%.2f netGEX=%.2f Bn",
+            log.info("%s (natif, rapide%s) pull ok — spot=%.2f netGEX=%.2f Bn, "
+                     "%d contrats + %d d'échéances lointaines",
                      code, ", enregistré" if persist else "", summary.spot,
-                     summary.net_gex / 1e9)
+                     summary.net_gex / 1e9, n_fast, len(df) - n_fast)
         except Exception:  # noqa: BLE001 — un échec ne doit rien casser d'autre
             log.exception("%s : échec de la collecte native rapide", code)
 
