@@ -48,6 +48,7 @@ class Rung:
     gex: float | None    # $ de gamma du mur (signé), None pour les autres niveaux
     dist: float          # niveau - spot, en points (positif = au-dessus du spot)
     near: bool           # au contact du spot
+    trough: bool = False  # Zéro Gamma replié sur le point bas du cumul (flux distants)
 
 
 def near_threshold(symbol: str) -> float:

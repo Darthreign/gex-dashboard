@@ -3023,6 +3023,11 @@ def _notional_row(row: dict, kind: str, strike: float, table) -> dict:
     return row
 
 
+def _trough(r) -> dict:
+    """`trough` sur un Zéro Gamma qui est le point bas du cumul ; absent sinon."""
+    return {"trough": True} if r.trough else {}
+
+
 def _notional_totals(tables: dict | None) -> dict:
     return {f"{c}_total{suffix}": float(t[c].sum())
             for suffix, t in (tables or {}).items() for c in t.columns}
@@ -3041,8 +3046,9 @@ def scalp_feed_levels(symbol: str) -> dict | None:
         # `dist` et `near` dépendent du spot et ne sont pas envoyés.
         table = notio[suffix] if notio else None
         return [_notional_row({"name": r.name, "price": r.price, "color": rung_color(r),
-                               "kind": r.kind, "gex": r.gex}, r.kind, r.price, table)
-                for r in _with_remote_levels(symbol, ctx["snap_spot"], keys, zeros.get(suffix),
+                               "kind": r.kind, "gex": r.gex, **_trough(r)},
+                              r.kind, r.price, table)
+                for r in _with_remote_levels(symbol, ctx["snap_spot"], keys, zeros.get(suffix, (None, False)),
                                              scalp.build_ladder(symbol, ctx["snap_spot"], zg, hvl,
                                                                 keys, walls))]
     return {"symbol": symbol, "as_of": _scalp_as_of(symbol),
@@ -3125,23 +3131,25 @@ def _bucket_flips(df: pd.DataFrame, spot: float, bucket: str) -> tuple[float | N
         return None, None
 
 
-def _bucket_zero(df: pd.DataFrame, bucket: str) -> float | None:
-    """Zéro Gamma (cumul par strike) d'un périmètre, pour les flux distants."""
+def _bucket_zero(df: pd.DataFrame, bucket: str) -> tuple[float | None, bool]:
+    """(Zéro Gamma du cumul par strike, replié sur le point bas ?) d'un périmètre,
+    pour les flux distants."""
     try:
-        return metrics.cumulative_zero(
+        return metrics.cumulative_zero_info(
             metrics.select_bucket(df, bucket, datetime.now(ET).date()))
     except Exception:  # noqa: BLE001 — chaîne partielle : rien plutôt qu'un faux
-        return None
+        return None, False
 
 
-def _with_remote_levels(symbol: str, spot: float, keys: dict | None, zero: float | None,
-                        rungs: list) -> list:
+def _with_remote_levels(symbol: str, spot: float, keys: dict | None,
+                        zero: tuple[float | None, bool], rungs: list) -> list:
     """Ajoute à une échelle des flux distants les niveaux que /scalp n'affiche
     pas : max pain (échéance la plus proche) et Zéro Gamma du cumul."""
-    extra = (("Max Pain", (keys or {}).get("max_pain"), "mp"), ("Zéro Gamma", zero, "zcum"))
+    extra = (("Max Pain", (keys or {}).get("max_pain"), "mp", False),
+             ("Zéro Gamma", zero[0], "zcum", zero[1]))
     rungs = rungs + [scalp.Rung(name, float(px), kind, None, float(px) - spot,
-                                abs(float(px) - spot) <= scalp.near_threshold(symbol))
-                     for name, px, kind in extra if px is not None]
+                                abs(float(px) - spot) <= scalp.near_threshold(symbol), trough)
+                     for name, px, kind, trough in extra if px is not None]
     return sorted(rungs, key=lambda r: (-r.price, r.name))
 
 
@@ -3210,7 +3218,8 @@ def scalp_feed_linked(symbol: str, underlying: str) -> dict | None:
         table = notio[suffix] if notio else None
         return [_notional_row({"name": r.name, "strike": round(r.price, 4),
                                "price": scalp.round_to_tick(symbol, xf(r.price)),
-                               "color": rung_color(r), "kind": r.kind, "gex": r.gex},
+                               "color": rung_color(r), "kind": r.kind, "gex": r.gex,
+                               **_trough(r)},
                               r.kind, r.price, table) for r in rungs]
     out = {"symbol": symbol, "underlying": underlying, "as_of": native["as_of"], "mode": mode,
            # heure de mesure de la conversion : maintenant si le cash cote, sinon

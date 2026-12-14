@@ -55,7 +55,7 @@ def test_flux_produit_flip_0dte_et_max_pain(monkeypatch):
     ctx = {"snap_spot": 20000.0, "zg": 20100.0, "hvl": 20050.0,
            "keys": {"call_wall": 20200.0, "max_pain": 19950.0}, "walls": [],
            "keys_0dte": {"max_pain": 20025.0}, "walls_0dte": [],
-           "flips_0dte": (19980.0, None), "zeros": {"": 20310.0, "_0dte": None}}
+           "flips_0dte": (19980.0, None), "zeros": {"": (20310.0, False), "_0dte": (None, False)}}
     monkeypatch.setattr(app, "scalp_context", lambda s: ctx)
     monkeypatch.setattr(app, "_scalp_as_of", lambda s: "x")
     monkeypatch.setattr(app, "_feed_notional", lambda s: None)
@@ -66,7 +66,11 @@ def test_flux_produit_flip_0dte_et_max_pain(monkeypatch):
     assert (zero["zg"], zero["mp"]) == (19980.0, 20025.0) and "hvl" not in zero
     assert tout["zcum"] == 20310.0 and "zcum" not in zero      # absent : omis
     row = next(r for r in d["levels"] if r["kind"] == "zcum")
-    assert row["name"] == "Zéro Gamma" and row["gex"] is None
+    assert row["name"] == "Zéro Gamma" and row["gex"] is None and "trough" not in row
+    ctx["zeros"] = {"": (20310.0, False), "_0dte": (19900.0, True)}
+    d = app.scalp_feed_levels("NQ")
+    assert [r["kind"] for r in d["levels"] + d["levels_0dte"] if "trough" in r] == ["zcum"]
+    assert next(r for r in d["levels_0dte"] if r["kind"] == "zcum")["trough"] is True
 
 
 def _gex(*vals):
@@ -80,3 +84,6 @@ def test_zero_du_cumul_ou_point_bas():
     assert z(_gex(-1.0, 2.0, -8.0, 3.0, 8.0)) == pytest.approx(135.0)  # passage d'avant ignoré
     assert z(_gex(1.0, 2.0)) is None and z(_gex(-1.0, -2.0)) is None
     assert z(_gex()) is None
+    info = metrics.cumulative_zero_info
+    assert info(_gex(-2.0, -4.0, 3.0, 1.0)) == (110.0, True)
+    assert info(_gex(-2.0, -4.0, 3.0, 6.0))[1] is False and info(_gex(1.0, 2.0)) == (None, False)

@@ -885,6 +885,11 @@ def expected_move(df: pd.DataFrame, spot: float) -> float | None:
 
 
 def cumulative_zero(df: pd.DataFrame) -> float | None:
+    """Niveau seul de `cumulative_zero_info`."""
+    return cumulative_zero_info(df)[0]
+
+
+def cumulative_zero_info(df: pd.DataFrame) -> tuple[float | None, bool]:
     """« Zéro Gamma » façon ATAS / MentorQ (demande du 14/12/2026) : GEX net par
     strike au prix de la chaîne, cumulé du strike le plus bas au plus haut.
 
@@ -893,23 +898,25 @@ def cumulative_zero(df: pd.DataFrame) -> float | None:
       puts lointains, ne sont que du bruit) ;
     - à défaut, le strike du point bas.
 
+    Renvoie (niveau, creux) : `creux` vrai quand le niveau est ce repli.
+
     Ce n'est PAS le Gamma Flip (`zero_gamma`), qui recalcule le gamma à chaque
     prix : l'écart médian mesuré est de 1 à 2 % à 14 jours. None si le point bas
     est au bord de la chaîne (GEX d'un seul signe : rien à désigner)."""
     if df.empty:
-        return None
+        return None, False
     cum = df.groupby("strike")["gex"].sum().sort_index().cumsum()
     k, v = cum.index.to_numpy(dtype=float), cum.to_numpy(dtype=float)
     if not np.isfinite(v).all():
-        return None
+        return None, False
     low = int(np.argmin(v))
     if v[low] >= 0 or low == len(v) - 1:
-        return None
+        return None, False
     up = np.where(v[low:] >= 0)[0]
     if len(up) == 0:
-        return float(k[low])
+        return float(k[low]), True
     i = low + int(up[0])
-    return float(k[i - 1] - v[i - 1] * (k[i] - k[i - 1]) / (v[i] - v[i - 1]))
+    return float(k[i - 1] - v[i - 1] * (k[i] - k[i - 1]) / (v[i] - v[i - 1])), False
 
 
 def key_levels(df: pd.DataFrame, spot: float,
