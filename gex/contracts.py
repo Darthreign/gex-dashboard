@@ -23,13 +23,13 @@ import logging
 import os
 import threading
 import time
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from pathlib import Path
 
 import requests
 
 from .config import SETTINGS
-from .metrics import ET
+from .metrics import ET, third_friday
 
 log = logging.getLogger(__name__)
 
@@ -154,6 +154,37 @@ def note_ratio(product: str, old: str, new: str, measured: float | None,
             hit["ratio"] = round(measured, 6)
         _save(state)
     return round(measured, 6)
+
+
+def _expired(symbol: str, today: date) -> bool:
+    """Trimestriel d'indice (« /NQZ6 ») échu : 3e vendredi de son mois passé."""
+    month = {"H": 3, "M": 6, "U": 9, "Z": 12}.get(symbol[-2:-1])
+    if month is None or not symbol[-1].isdigit():
+        return False
+    year = today.year // 10 * 10 + int(symbol[-1])
+    year += 10 if year < today.year - 5 else -10 if year > today.year + 5 else 0
+    return third_friday(year, month) < today
+
+
+def feed_fields(product: str, contract: str | None, today: date | None = None) -> dict:
+    """Champs `contract` et `ratios` des flux distants (Squirrel X) : contrat dans
+    lequel sont les prix du message, et rapport à appliquer pour les lire sur
+    l'autre contrat encore coté (prix = prix du message × rapport). `contract`
+    seul si aucun rapport n'est connu, {} si le contrat ne l'est pas."""
+    if not contract:
+        return {}
+    today = today or datetime.now(ET).date()
+    ratios = {}
+    for r in load().get(product) or []:
+        if r["to"] == contract:
+            ratios[r["from"]] = 1 / float(r["ratio"])
+        elif r["from"] == contract:
+            ratios[r["to"]] = float(r["ratio"])
+    live = {c.lstrip("/"): round(v, 6) for c, v in ratios.items() if not _expired(c, today)}
+    out: dict = {"contract": contract.lstrip("/")}
+    if live:
+        out["ratios"] = {out["contract"]: 1, **live}
+    return out
 
 
 def factor_since(product: str, session: str) -> float:

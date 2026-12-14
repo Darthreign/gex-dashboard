@@ -3033,6 +3033,25 @@ def _notional_totals(tables: dict | None) -> dict:
             for suffix, t in (tables or {}).items() for c in t.columns}
 
 
+def _chain_contract(symbol: str) -> str | None:
+    """Contrat dans lequel sont les strikes de la chaîne NQ / ES affichée :
+    `quote_contract` depuis la conversion au roll, sinon le contrat livré si
+    toutes les options portent sur le même. None pour un sous-jacent cash."""
+    if symbol not in ("NQ", "ES"):
+        return None
+    st = chain_state(symbol)
+    with STATE.lock:
+        df = getattr(st, "enriched", None)
+    if df is None or df.empty:
+        return None
+    if "quote_contract" in df.columns:
+        return str(df["quote_contract"].iloc[0])
+    if "underlying_symbol" not in df.columns:
+        return None
+    known = df["underlying_symbol"].dropna().unique()
+    return str(known[0]) if len(known) == 1 else None
+
+
 def scalp_feed_levels(symbol: str) -> dict | None:
     """Niveaux du graphique /scalp pour un indicateur distant, sans le spot."""
     ctx = scalp_context(symbol)
@@ -3052,6 +3071,7 @@ def scalp_feed_levels(symbol: str) -> dict | None:
                                              scalp.build_ladder(symbol, ctx["snap_spot"], zg, hvl,
                                                                 keys, walls))]
     return {"symbol": symbol, "as_of": _scalp_as_of(symbol),
+            **contracts.feed_fields(symbol, _chain_contract(symbol)),
             "levels": ladder(ctx["keys"], ctx["walls"], "", ctx["zg"], ctx["hvl"]),
             "levels_0dte": ladder(ctx.get("keys_0dte") or {}, ctx.get("walls_0dte") or [], "_0dte",
                                   *ctx.get("flips_0dte", (None, None))),
@@ -3066,7 +3086,8 @@ def scalp_feed_profile(symbol: str) -> dict | None:
     profile = scalp_gex_profile(symbol, _scalp_live_spot(symbol, ctx))
     if not profile:
         return None
-    return {"symbol": symbol, "as_of": _scalp_as_of(symbol), "profile": profile}
+    return {"symbol": symbol, "as_of": _scalp_as_of(symbol),
+            **contracts.feed_fields(symbol, _chain_contract(symbol)), "profile": profile}
 
 
 SCALP_FEED_BUILDERS = {"levels": scalp_feed_levels, "profile": scalp_feed_profile}
@@ -3224,6 +3245,8 @@ def scalp_feed_linked(symbol: str, underlying: str) -> dict | None:
                                **_trough(r)},
                               r.kind, r.price, table) for r in rungs]
     out = {"symbol": symbol, "underlying": underlying, "as_of": native["as_of"], "mode": mode,
+           # le future suivi par le flux de prix : c'est lui qui a servi à convertir
+           **contracts.feed_fields(symbol, contracts.short_symbol(QUOTES.stream_of(symbol))),
            # heure de mesure de la conversion : maintenant si le cash cote, sinon
            # celle de la chaîne de l'indice dont vient le basis figé
            "basis_as_of": (datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ") if live

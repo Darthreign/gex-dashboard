@@ -352,3 +352,25 @@ def test_contrat_echu_ne_fait_pas_attendre_ni_deriver(monkeypatch):
     df = futopt.build_native_chain("NQ")
     assert set(df["underlying_symbol"]) == {"/NQH7"}
     assert not any("/NQZ26:XCME" in a for a in appels)
+
+
+def test_champs_contrat_et_rapports_du_flux(monkeypatch):
+    """Format convenu avec Squirrel X le 14/12/2026 : prix × rapport."""
+    assert contracts.feed_fields("NQ", None) == {}
+    assert contracts.feed_fields("NQ", "/NQH7", date(2026, 12, 14)) == {"contract": "NQH7"}
+    _roll()
+    f = contracts.feed_fields("NQ", "/NQH7", date(2026, 12, 18))
+    assert f == {"contract": "NQH7", "ratios": {"NQH7": 1, "NQZ6": round(1 / R, 6)}}
+    assert contracts.feed_fields("NQ", "/NQZ6", date(2026, 12, 14))["ratios"] == {"NQZ6": 1, "NQH7": R}
+    # échu : plus proposé
+    assert contracts.feed_fields("NQ", "/NQH7", date(2026, 12, 19)) == {"contract": "NQH7"}
+
+
+def test_contrat_de_la_chaine_affichee(monkeypatch):
+    st = type("S", (), {})()
+    monkeypatch.setattr(app, "chain_state", lambda s: st)
+    st.enriched = _chain(26340.0)
+    assert app._chain_contract("NQ") == "/NQZ6"
+    st.enriched = futopt.to_active_contract(_chain(26340.0), {"/NQZ6": R}, "/NQH7")
+    assert app._chain_contract("NQ") == "/NQH7"
+    assert app._chain_contract("SPX") is None
