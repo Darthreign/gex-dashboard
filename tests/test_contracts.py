@@ -133,6 +133,7 @@ def test_prix_des_seances_d_avant_le_roll():
     _roll()
     assert contracts.factor_since("NQ", "2026-12-11") == pytest.approx(R)
     assert contracts.factor_since("NQ", "2026-12-14") == 1.0
+    assert contracts.factor_since("MNQ", "2026-12-11") == pytest.approx(R)
     assert contracts.factor_since("ES", "2026-12-11") == 1.0
     store.save_session_close("NQ", "2026-12-11", 26000.0)
     assert store.last_session_spot("NQ") == pytest.approx(26000.0 * R)
@@ -318,3 +319,36 @@ def test_conversion_indice_marche_ferme(monkeypatch):
 def test_symbole_court():
     assert contracts.short_symbol("/NQH27:XCME") == "/NQH7"
     assert contracts.short_symbol(None) is None
+
+
+def test_contrat_echu_ne_fait_pas_attendre_ni_deriver(monkeypatch):
+    """Vendredi d'échéance : options de décembre échues ignorées, et un contrat
+    muet n'allonge pas la collecte."""
+    import asyncio
+
+    async def muet(*a, **k):
+        await asyncio.sleep(30)
+    monkeypatch.setattr(futopt, "_collect", muet)
+    monkeypatch.setattr(futopt, "RATIO_WAIT_S", 0.05)
+    _roll()
+    ch = pd.concat([_chain(26340.0), _chain(26600.0, "/NQH7")], ignore_index=True)
+    t0 = time.monotonic()
+    assert futopt.contract_ratios("NQ", ch, "j", TABLE)["/NQZ6"] == pytest.approx(R)
+    assert time.monotonic() - t0 < 5
+
+    appels = []
+    async def note(symbols, **k):
+        appels.append(symbols)
+        return {}
+    monkeypatch.setattr(futopt, "_collect", note)
+    monkeypatch.setattr(futopt, "quote_token", lambda: ("", "", "j"))
+    monkeypatch.setattr(futopt, "_reference_spot", lambda *a: 26600.0)
+    monkeypatch.setattr(futopt, "get_multiplier", lambda *a: 20.0)
+    monkeypatch.setattr(contracts, "table", lambda *a: TABLE)
+    today = datetime.now(ET).date()
+    ch["expiry"] = [today - timedelta(days=1) if u == "/NQZ6" else today + timedelta(days=3)
+                    for u in ch["underlying_symbol"]]
+    monkeypatch.setattr(futopt, "fetch_chain_instruments", lambda *a: ch)
+    df = futopt.build_native_chain("NQ")
+    assert set(df["underlying_symbol"]) == {"/NQH7"}
+    assert not any("/NQZ26:XCME" in a for a in appels)

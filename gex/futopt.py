@@ -552,6 +552,9 @@ def _reference_spot(product_code: str, access_token: str,
     return None
 
 
+RATIO_WAIT_S = 15.0
+
+
 def contract_ratios(product_code: str, chain: pd.DataFrame, access_token: str,
                     table: dict) -> dict[str, float]:
     """{contrat de livraison: rapport contrat affiché / contrat de livraison}.
@@ -572,7 +575,9 @@ def contract_ratios(product_code: str, chain: pd.DataFrame, access_token: str,
         def _done(got: dict) -> bool:
             return all(contracts.mid(got.get(s)) for s in wanted)
         try:
-            quoted = asyncio.run(_collect(wanted, events=("Quote",), early_stop=_done))
+            # borné : un contrat qui ne cote plus ferait attendre le plafond de 90 s
+            quoted = asyncio.run(asyncio.wait_for(
+                _collect(wanted, events=("Quote",), early_stop=_done), RATIO_WAIT_S))
         except Exception:  # noqa: BLE001 — repli sur le dernier rapport connu
             log.exception("%s : cotation des deux contrats impossible", product_code)
     new = contracts.mid(quoted.get(streams.get(active)))
@@ -629,6 +634,10 @@ def build_native_chain(product_code: str, window: float = DEFAULT_WINDOW,
         return None
 
     chain = fetch_chain_instruments(product_code, access)
+    # options échues mais encore au référentiel (dernier matin du trimestriel) :
+    # elles feraient coter un contrat qui ne se négocie plus
+    left = seconds_to_expiry(pd.Series(chain["expiry"]), datetime.now(ET), am_settled(chain))
+    chain = chain[np.asarray(left) > 0].reset_index(drop=True)
     # échéances d'abord : le rapport n'est mesuré que si une option RETENUE livre
     # un autre contrat que celui affiché
     chain = filter_chain(chain, spot, window + contracts.RATIO_MAX_GAP, max_days, trading_days)

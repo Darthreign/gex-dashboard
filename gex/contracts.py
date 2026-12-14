@@ -41,6 +41,8 @@ RATIO_STEP = 1e-4
 RATIO_MAX_GAP = 0.05         # deux trimestriels d'indice ne s'écartent jamais de 5 %
 MAX_SPREAD = 2e-3            # fourchette plus large que 0,2 % : cotation inexploitable
 KEEP_ROLLS = 8
+# mêmes échéances et mêmes prix que le contrat plein, dont les options donnent le rapport
+MICROS = {"MNQ": "NQ", "MES": "ES"}
 
 _lock = threading.Lock()
 _tables: dict[str, tuple[float, dict]] = {}
@@ -158,7 +160,7 @@ def factor_since(product: str, session: str) -> float:
     """Rapport à appliquer à un prix de la séance `session` pour l'exprimer dans
     le contrat affiché aujourd'hui (1.0 s'il n'y a pas eu de roll depuis)."""
     f = 1.0
-    for r in load().get(product) or []:
+    for r in load().get(MICROS.get(product, product)) or []:
         if r["session"] > session:
             f *= float(r["ratio"])
     return f
