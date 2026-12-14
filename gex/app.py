@@ -57,6 +57,7 @@ C = {
     "neg": "#e66767",   # GEX négatif / flux vendeur (rouge)
     "spot": "#ffffff",
     "zg": "#c98500",    # jaune sombre — Gamma Flip
+    "zcum": "#d95926",  # orange — Zéro Gamma du cumul par strike (flux distants)
     "lvl": "#9085e9",   # violet — niveaux GEX 0DTE (mur à GEX net positif)
     "lvlneg": "#e0709c",  # rose — mur à GEX net négatif (puts dominants)
     "hvl": "#199e70",   # aqua — HVL (bascule pondérée par le volume du jour)
@@ -1414,6 +1415,7 @@ def scalp_context(symbol: str) -> dict | None:
            "keys": res["keys"], "walls": walls, "keys_0dte": keys0, "walls_0dte": walls0,
            # flip / HVL 0DTE : flux distant (levels:<SYM>) seulement, /scalp ne les lit pas
            "flips_0dte": _bucket_flips(df, snap.spot, "0DTE"),
+           "zeros": {"": _bucket_zero(df, "Tout"), "_0dte": _bucket_zero(df, "0DTE")},
            "gamma": rd["gamma"] if rd else None,
            "open": open_, "vix": digest._current_vix(),
            "gex0": summary.net_gex_0dte if summary else None,
@@ -1726,7 +1728,7 @@ def scalp_head(symbol: str, lang: str, ctx: dict, spot: float) -> html.Div:
 
 
 _SC_KIND_COLOR = {"cw": "cw", "ps": "ps", "zg": "zg", "hvl": "hvl", "d1": "d1", "gex": "lvl",
-                  "mp": "muted"}
+                  "mp": "muted", "zcum": "zcum"}
 
 
 def rung_color(r) -> str:
@@ -3033,14 +3035,16 @@ def scalp_feed_levels(symbol: str) -> dict | None:
         return None
     notio = _feed_notional(symbol)
 
+    zeros = ctx.get("zeros") or {}
+
     def ladder(keys, walls, suffix, zg, hvl):
         # `dist` et `near` dépendent du spot et ne sont pas envoyés.
         table = notio[suffix] if notio else None
         return [_notional_row({"name": r.name, "price": r.price, "color": rung_color(r),
                                "kind": r.kind, "gex": r.gex}, r.kind, r.price, table)
-                for r in _with_max_pain(symbol, ctx["snap_spot"], keys,
-                                        scalp.build_ladder(symbol, ctx["snap_spot"], zg, hvl,
-                                                           keys, walls))]
+                for r in _with_remote_levels(symbol, ctx["snap_spot"], keys, zeros.get(suffix),
+                                             scalp.build_ladder(symbol, ctx["snap_spot"], zg, hvl,
+                                                                keys, walls))]
     return {"symbol": symbol, "as_of": _scalp_as_of(symbol),
             "levels": ladder(ctx["keys"], ctx["walls"], "", ctx["zg"], ctx["hvl"]),
             "levels_0dte": ladder(ctx.get("keys_0dte") or {}, ctx.get("walls_0dte") or [], "_0dte",
@@ -3121,15 +3125,23 @@ def _bucket_flips(df: pd.DataFrame, spot: float, bucket: str) -> tuple[float | N
         return None, None
 
 
-def _with_max_pain(symbol: str, spot: float, keys: dict | None, rungs: list) -> list:
-    """Ajoute le max pain (échéance la plus proche) à une échelle des flux
-    distants. /scalp ne l'affiche pas."""
-    mp = (keys or {}).get("max_pain")
-    if mp is None:
-        return rungs
-    mp = float(mp)
-    rungs = rungs + [scalp.Rung("Max Pain", mp, "mp", None, mp - spot,
-                                abs(mp - spot) <= scalp.near_threshold(symbol))]
+def _bucket_zero(df: pd.DataFrame, bucket: str) -> float | None:
+    """Zéro Gamma (cumul par strike) d'un périmètre, pour les flux distants."""
+    try:
+        return metrics.cumulative_zero(
+            metrics.select_bucket(df, bucket, datetime.now(ET).date()))
+    except Exception:  # noqa: BLE001 — chaîne partielle : rien plutôt qu'un faux
+        return None
+
+
+def _with_remote_levels(symbol: str, spot: float, keys: dict | None, zero: float | None,
+                        rungs: list) -> list:
+    """Ajoute à une échelle des flux distants les niveaux que /scalp n'affiche
+    pas : max pain (échéance la plus proche) et Zéro Gamma du cumul."""
+    extra = (("Max Pain", (keys or {}).get("max_pain"), "mp"), ("Zéro Gamma", zero, "zcum"))
+    rungs = rungs + [scalp.Rung(name, float(px), kind, None, float(px) - spot,
+                                abs(float(px) - spot) <= scalp.near_threshold(symbol))
+                     for name, px, kind in extra if px is not None]
     return sorted(rungs, key=lambda r: (-r.price, r.name))
 
 
@@ -3168,9 +3180,9 @@ def _linked_native(underlying: str) -> dict | None:
             labels = wall_labels(res["levels"])
             walls = [(labels[lv.strike], lv.strike, lv.gex) for lv in res["levels"].itertuples()]
         b_zg, b_hvl = (zg, hvl) if bucket == "Tout" else fl[2]
-        return _with_max_pain(underlying, snap.spot, res["keys"],
-                              scalp.build_ladder(underlying, snap.spot, b_zg, b_hvl,
-                                                 res["keys"], walls))
+        return _with_remote_levels(underlying, snap.spot, res["keys"], _bucket_zero(df, bucket),
+                                   scalp.build_ladder(underlying, snap.spot, b_zg, b_hvl,
+                                                      res["keys"], walls))
     native = {"as_of": _scalp_as_of(underlying), "levels": ladder("Tout"), "levels_0dte": ladder("0DTE")}
     _LINKED_NATIVE[underlying] = (now, snap.fetched_at, native)
     return native

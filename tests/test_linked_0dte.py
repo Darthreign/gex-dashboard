@@ -43,6 +43,8 @@ def test_flip_0dte_distinct_et_max_pain(linked):
     assert by["0"]["zg"].price != pytest.approx(zg_all)
     assert by["0"]["mp"].price == metrics.max_pain(sub) == by["all"]["mp"].price
     assert by["all"]["mp"].name == "Max Pain" and app.rung_color(by["0"]["mp"]) == app.C["muted"]
+    assert by["0"]["zcum"].price == metrics.cumulative_zero(sub)
+    assert by["all"]["zcum"].price == metrics.cumulative_zero(df)
     prices = [r.price for r in native["levels_0dte"]]
     assert prices == sorted(prices, reverse=True)
 
@@ -53,7 +55,7 @@ def test_flux_produit_flip_0dte_et_max_pain(monkeypatch):
     ctx = {"snap_spot": 20000.0, "zg": 20100.0, "hvl": 20050.0,
            "keys": {"call_wall": 20200.0, "max_pain": 19950.0}, "walls": [],
            "keys_0dte": {"max_pain": 20025.0}, "walls_0dte": [],
-           "flips_0dte": (19980.0, None)}
+           "flips_0dte": (19980.0, None), "zeros": {"": 20310.0, "_0dte": None}}
     monkeypatch.setattr(app, "scalp_context", lambda s: ctx)
     monkeypatch.setattr(app, "_scalp_as_of", lambda s: "x")
     monkeypatch.setattr(app, "_feed_notional", lambda s: None)
@@ -62,3 +64,19 @@ def test_flux_produit_flip_0dte_et_max_pain(monkeypatch):
     zero = {r["kind"]: r["price"] for r in d["levels_0dte"]}
     assert (tout["zg"], tout["hvl"], tout["mp"]) == (20100.0, 20050.0, 19950.0)
     assert (zero["zg"], zero["mp"]) == (19980.0, 20025.0) and "hvl" not in zero
+    assert tout["zcum"] == 20310.0 and "zcum" not in zero      # absent : omis
+    row = next(r for r in d["levels"] if r["kind"] == "zcum")
+    assert row["name"] == "Zéro Gamma" and row["gex"] is None
+
+
+def _gex(*vals):
+    return pd.DataFrame({"strike": [100.0 + 10 * i for i in range(len(vals))], "gex": vals})
+
+
+def test_zero_du_cumul_ou_point_bas():
+    z = metrics.cumulative_zero
+    assert z(_gex(-2.0, -4.0, 3.0, 6.0)) == pytest.approx(125.0)   # cumul -2 -6 -3 +3
+    assert z(_gex(-2.0, -4.0, 3.0, 1.0)) == 110.0                  # jamais compensé : point bas
+    assert z(_gex(-1.0, 2.0, -8.0, 3.0, 8.0)) == pytest.approx(135.0)  # passage d'avant ignoré
+    assert z(_gex(1.0, 2.0)) is None and z(_gex(-1.0, -2.0)) is None
+    assert z(_gex()) is None
