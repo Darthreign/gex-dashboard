@@ -110,6 +110,10 @@ TRACKED_FUTURES: tuple[str, ...] = ("NQ", "ES")
 # en double.
 TICK_ONLY_FUTURES: tuple[str, ...] = ("MNQ", "MES", "MGC", "GC", "CL", "MCL")
 
+# Futures d'indice trimestriels dont on garde le contrat sortant jusqu'à échéance,
+# dans data/ticks_sortant/<produit> (cf. scheduler.flush_ticks).
+OUTGOING_FUTURES: tuple[str, ...] = ("NQ", "ES", "MNQ", "MES")
+
 # La session se recycle (reconnexion + reconstruction d'univers) à ce rythme :
 # suffisant pour rattraper un roll de contrat le jour dit et repartir sur une
 # connexion fraîche, sans reconnecter pour rien en pleine séance.
@@ -151,6 +155,8 @@ class TickCapture:
         # volume de la veille n'est connu (cf. roll.dominant) — un ordre déduit
         # du volume de la minute courante ne serait pas un repli fiable.
         self._order: dict[str, list[str]] = {}
+        # contrat que le courtier vient de quitter, encore coté (cf. roll.resolve_outgoing)
+        self._outgoing: dict[str, tuple[str, str] | None] = {}
         self._lock = threading.Lock()
         self._started = False
         self._state = "off"
@@ -339,6 +345,12 @@ class TickCapture:
         """[contrat actif, contrat suivant] pour `symbol`, ordre du courtier."""
         with self._lock:
             return list(self._order.get(symbol, []))
+
+    def outgoing(self, symbol: str) -> str | None:
+        """Contrat quitté par le courtier mais encore capturé, ou None."""
+        with self._lock:
+            hit = self._outgoing.get(symbol)
+        return hit[1] if hit else None
 
     # -- cycle de vie -----------------------------------------------------
 
@@ -545,6 +557,17 @@ class TickCapture:
                 self._order[label] = [code for _, code in pair]
                 self._active = {s: l for s, l in self._active.items() if l != label}
                 self._active[pair[0][0]] = label
+            if label not in OUTGOING_FUTURES:
+                continue
+            try:
+                leaving = roll.resolve_outgoing(label, access)
+            except Exception:  # noqa: BLE001 — complément : jamais bloquant
+                leaving = self._outgoing.get(label)
+                log.warning("Capture tick : contrat sortant %s non résolu", label)
+            with self._lock:
+                self._outgoing[label] = leaving
+            if leaving:
+                out[leaving[0]] = (label, leaving[1])
         return out
 
     def _run(self) -> None:

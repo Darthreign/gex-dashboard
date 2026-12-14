@@ -15,7 +15,7 @@ from datetime import UTC, datetime, time, timedelta
 import pandas as pd
 from apscheduler.schedulers.background import BackgroundScheduler
 
-from . import flowtape, idxopt, metrics, rates, roll, store, vxn
+from . import contracts, flowtape, idxopt, metrics, rates, roll, store, vxn
 from .config import SETTINGS, UNDERLYINGS
 from .ingest import ChainSnapshot, fetch_chain, fetch_index_spot
 from .metrics import ET, SummaryMetrics
@@ -285,6 +285,11 @@ def _is_wide(df: pd.DataFrame, now_et: datetime) -> bool:
         futopt.FAST_TRADING_DAYS, now_et))
 
 
+def _quote_contract(df: pd.DataFrame) -> str | None:
+    """Contrat future dans lequel les prix de la chaîne sont exprimés."""
+    return str(df["quote_contract"].iloc[0]) if "quote_contract" in df and len(df) else None
+
+
 def with_far_expiries(fast: pd.DataFrame, wide: tuple[pd.DataFrame, datetime] | None,
                       now_et: datetime) -> pd.DataFrame:
     """Collecte rapide complétée des échéances plus lointaines de la dernière
@@ -300,6 +305,8 @@ def with_far_expiries(fast: pd.DataFrame, wide: tuple[pd.DataFrame, datetime] | 
     df, ts = wide
     if not timedelta(0) <= now_et - ts <= WIDE_MAX_AGE:
         return fast
+    if _quote_contract(df) != _quote_contract(fast):
+        return fast             # roll entre les deux collectes : prix d'un autre contrat
     far = df[df["expiry"] > fast["expiry"].max()]
     if far.empty:
         return fast
@@ -342,7 +349,8 @@ def pull_native_options() -> None:
             df_cached, ts = cached
             age_s = (datetime.now(ET) - ts.replace(tzinfo=ET)).total_seconds()
             # un snapshot de la collecte rapide (15h36) ne remplace pas la large
-            if 0 <= age_s < NATIVE_CACHE_FRESH_S and _is_wide(df_cached, ts.replace(tzinfo=ET)):
+            if (0 <= age_s < NATIVE_CACHE_FRESH_S and "quote_contract" in df_cached
+                    and _is_wide(df_cached, ts.replace(tzinfo=ET))):
                 _WIDE[code] = (df_cached, ts.replace(tzinfo=ET))
                 _seed_native_state(code, df_cached, ts.replace(tzinfo=ET))
                 log.info("%s (natif) : cache de %.0f s, collecte live sautée",
@@ -617,9 +625,22 @@ def flush_ticks() -> None:
             #    une série CONTINUE, comparable au jeu de référence. L'ordre
             #    passé est celui du courtier ([actif, suivant]) : c'est lui qui
             #    sert de repli tant qu'aucun volume de veille n'est connu.
-            contracts = [c for c in CAPTURE.contract_order(symbol) if c in per_c]
-            contracts += [c for c in per_c if c not in contracts]
-            keep = roll.dominant(symbol, day, contracts)
+            # Le contrat SORTANT (roulé par le courtier, encore coté jusqu'à son
+            # échéance) va dans son propre dossier : ses prix ne doivent jamais
+            # entrer dans la série du contrat affiché.
+            leaving = CAPTURE.outgoing(symbol)
+            if per_c.get(leaving):
+                part = per_c[leaving]
+                try:
+                    store.append_ticks(symbol, [{**r, "contract": leaving} for _, r in part],
+                                       part[0][0], root="ticks_sortant")
+                except Exception:  # noqa: BLE001 — une écriture ratée ne doit rien casser
+                    log.exception("Capture tick : échec écriture %s (%s)", symbol, leaving)
+            # la liste complète, même sans échange dans la minute : sinon une
+            # minute creuse du dominant écrirait celle de l'autre contrat
+            order = [c for c in CAPTURE.contract_order(symbol) if c != leaving]
+            order += [c for c in per_c if c not in order and c != leaving]
+            keep = roll.dominant(symbol, day, order)
             items = per_c.get(keep) or []
             if not items:
                 continue
@@ -722,6 +743,29 @@ def record_session_close(now: datetime | None = None) -> None:
             log.exception("%s : relevé de clôture cash impossible", code)
 
 
+def record_index_basis(now: datetime | None = None) -> None:
+    """Relève l'écart future - indice en séance cash : c'est lui qui convertit
+    les niveaux SPX / NDX quand l'indice ne cote plus (cf. contracts.index_basis).
+    Arrêt à 15:59 : au-delà l'indice se fige et l'écart n'en est plus un."""
+    now = now or datetime.now(ET)
+    if not market_is_open(now) or not time(9, 35) <= now.time() < time(16, 0):
+        return
+    for u in UNDERLYINGS.values():
+        if not u.future or u.role != "target":
+            continue
+        with QUOTES.lock:
+            idx, fut = QUOTES.ticks.get(u.key), QUOTES.ticks.get(u.future)
+            fresh = all(t is not None and t.price and now.timestamp() - t.ts < 60 for t in (idx, fut))
+            prices = (idx.price, fut.price) if fresh else None
+        if prices is None:
+            continue
+        try:
+            contracts.note_index_basis(u.key, u.future, *prices,
+                                       contracts.short_symbol(QUOTES.stream_of(u.future)), now)
+        except Exception:  # noqa: BLE001 — un relevé manqué ne doit pas tuer le planificateur
+            log.exception("%s : relevé du basis impossible", u.key)
+
+
 def start_scheduler(embedded_capture: bool = True, ingest: bool = True) -> BackgroundScheduler:
     """`embedded_capture=False` : la capture (ticks, tape, bougies) vit dans un
     autre process, le dashboard n'écrit donc AUCUN de ces flux.
@@ -734,6 +778,8 @@ def start_scheduler(embedded_capture: bool = True, ingest: bool = True) -> Backg
     else:
         sched.add_job(discard_bars, "interval", seconds=30, max_instances=1,
                       coalesce=True)
+    # par le process web : son flux de prix est celui qui sert aux conversions
+    sched.add_job(record_index_basis, "interval", minutes=1, max_instances=1, coalesce=True)
     if not ingest:
         sched.add_job(rates.refresh, "cron", day_of_week="mon-fri", hour=8, minute=15)
         sched.start()

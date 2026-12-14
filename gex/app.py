@@ -22,7 +22,7 @@ from dash import Dash, ctx, dcc, html, no_update
 from dash.dependencies import Input, Output, State
 from dash.exceptions import PreventUpdate
 
-from . import broadcast, digest, livechain, metrics, mocpage, scales, scalp, store
+from . import broadcast, contracts, digest, livechain, metrics, mocpage, scales, scalp, store
 from .bars import swing_move, volume_bars, zigzag
 from .api import _futures_last_price, register_api
 from .tt_web import connection_status, register_oauth
@@ -3201,8 +3201,8 @@ def scalp_feed_linked(symbol: str, underlying: str) -> dict | None:
     `symbol` : chaque ligne porte son `strike` natif et son `price` en points du
     future. Conversion par `gex/scales.py` : décalage du basis pour l'indice de
     ce future (exact), ratio des prix pour l'ETF (approximation, à lire comme une
-    zone). Marché cash fermé, le basis est celui de la dernière chaîne (parité
-    call-put), figé : cf. `_transform_for`. None si la conversion est impossible,
+    zone). Marché cash fermé, le basis est le dernier mesuré en séance,
+    figé : cf. `_transform_for`. None si la conversion est impossible,
     plutôt que des prix faux."""
     native = _linked_native(underlying)
     if native is None:
@@ -3211,6 +3211,8 @@ def scalp_feed_linked(symbol: str, underlying: str) -> dict | None:
     if mode == "native":
         return None
     live = market_is_open() or (mode == "ratio" and etf_live_ratio(underlying, symbol) is not None)
+    source = scales.scale_by_key(symbol).source
+    frozen = None if live else _closed_basis(UNDERLYINGS.get(source))
 
     notio = _feed_notional(underlying)      # monnaie du sous-jacent, non convertie
 
@@ -3225,7 +3227,8 @@ def scalp_feed_linked(symbol: str, underlying: str) -> dict | None:
            # heure de mesure de la conversion : maintenant si le cash cote, sinon
            # celle de la chaîne de l'indice dont vient le basis figé
            "basis_as_of": (datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ") if live
-                           else _scalp_as_of(scales.scale_by_key(symbol).source)),
+                           else frozen[1].astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ") if frozen
+                           else _scalp_as_of(source)),
            "basis_live": live,
            "levels": rows(native["levels"], ""), "levels_0dte": rows(native["levels_0dte"], "_0dte"),
            **_notional_totals(notio)}
@@ -3883,6 +3886,13 @@ def oi_change_fig(chg: pd.DataFrame, spot: float, lang: str, prev_day: str,
     return fig
 
 
+def _closed_basis(u) -> tuple[float, datetime] | None:
+    """(écart, heure) à appliquer à l'indice `u` marché cash fermé, ou None."""
+    if u is None or not u.future:
+        return None
+    return contracts.index_basis(u.key, contracts.short_symbol(QUOTES.stream_of(u.future)))
+
+
 def _transform_for(symbol: str, scale_key: str | None):
     """Fonction de transposition des prix vers l'échelle demandée.
 
@@ -3907,8 +3917,9 @@ def _transform_for(symbol: str, scale_key: str | None):
     # transposés avec lui — un gap de 330 points sur NQ décalerait les murs
     # d'autant, alors qu'ils décrivent des positions arrêtées la veille.
     #
-    # Marché fermé, on garde donc le basis de parité call-put du dernier pull,
-    # qui est un vrai coût de portage et reste stable.
+    # Marché fermé, on garde donc le dernier basis mesuré en séance
+    # (cf. contracts.index_basis), à défaut celui de parité call-put du dernier
+    # pull : un vrai coût de portage, stable.
     #
     # Les sous-jacents SANS future (QQQ, SPY) prennent eux aussi leur prix temps
     # réel en séance : le spot de leur chaîne CBOE est différé, et le marier au
@@ -3927,6 +3938,11 @@ def _transform_for(symbol: str, scale_key: str | None):
                 bases[u.key] = fut - idx
 
     else:
+        # SPX / NDX : dernier écart mesuré en séance, ramené au contrat affiché
+        for u in UNDERLYINGS.values():
+            hit = _closed_basis(u)
+            if hit is not None:
+                bases[u.key] = hit[0]
         # Hors séance cash, un ETF (QQQ, SPY) cote quand même (23/5 depuis le
         # 06/12/2026) alors que l'indice reste figé : le ratio « NDX figé +
         # basis » / « QQQ du moment » portait tout le mouvement de nuit du QQQ

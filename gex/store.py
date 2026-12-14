@@ -258,7 +258,10 @@ def previous_close_spot(symbol: str, day: str | None = None) -> float | None:
         # figé (QQQ à 647,56 le 05/12/2026 pour une clôture vendredi à 654,8)
         keep &= (minute >= lo) & (minute <= hi) & (ts.dt.day_of_week < 5)
     prev = h[keep].sort_values("timestamp", kind="stable")
-    return float(prev["spot"].iloc[-1]) if not prev.empty else None
+    if prev.empty:
+        return None
+    last = prev.iloc[-1]
+    return float(last["spot"]) * _roll_factor(symbol, last["timestamp"])
 
 
 SESSION_SPOT_MIN = (9 * 60 + 30, 16 * 60 + 15)   # minutes de New York, clôture + dernier relevé
@@ -304,6 +307,15 @@ def save_session_close(symbol: str, day: str, spot: float) -> None:
     os.replace(tmp, path)
 
 
+def _roll_factor(symbol: str, session) -> float:
+    """Rapport qui ramène un prix NQ / ES au contrat affiché aujourd'hui
+    (cf. gex/contracts.py). `session` : jour de séance CME, ou horodatage NY."""
+    from . import contracts
+    if not isinstance(session, str):
+        session = contracts.cme_session(pd.Timestamp(session))
+    return contracts.factor_since(symbol, session)
+
+
 def last_session_spot(symbol: str) -> float | None:
     """Dernier spot relevé EN SÉANCE cash (09:30–16:15 New York), quel qu'en soit
     le jour : la clôture du jour dès 16:00, celle de la veille avant l'ouverture.
@@ -314,6 +326,8 @@ def last_session_spot(symbol: str) -> float | None:
     de New York. Le relevé de 16h00 (`session_close`, NQ/ES) l'emporte s'il est
     plus récent que le dernier point d'historique en séance."""
     close = session_close(symbol)
+    if close:
+        close = (close[0], close[1] * _roll_factor(symbol, close[0]))
     h = _spot_history(symbol)
     if h.empty or "spot" not in h.columns:
         return close[1] if close else None
@@ -326,7 +340,7 @@ def last_session_spot(symbol: str) -> float | None:
     last = ok.sort_values("timestamp", kind="stable").iloc[-1]
     if close and pd.Timestamp(f"{close[0]} 16:00") >= pd.Timestamp(last["timestamp"]):
         return close[1]
-    return float(last["spot"])
+    return float(last["spot"]) * _roll_factor(symbol, last["timestamp"])
 
 
 # --- Séances des actions et ETF (23/5 depuis le 06/12/2026) ------------------
@@ -424,8 +438,10 @@ def load_prices(symbol: str, day: str) -> pd.DataFrame:
     return _read_parquet_retry(path) if path.exists() else pd.DataFrame()
 
 
-def append_ticks(symbol: str, rows: list[dict], ts: datetime) -> Path | None:
-    """Ajoute des ticks bruts au PARQUET JOURNALIER du symbole.
+def append_ticks(symbol: str, rows: list[dict], ts: datetime,
+                 root: str = "ticks") -> Path | None:
+    """Ajoute des ticks bruts au PARQUET JOURNALIER du symbole. `root` :
+    « ticks_sortant » pour le contrat que le courtier vient de quitter.
 
     Schéma aligné sur le jeu de référence `ticks_full` (Databento) pour que la
     capture live soit directement exploitable par le backtest : colonnes
@@ -441,7 +457,7 @@ def append_ticks(symbol: str, rows: list[dict], ts: datetime) -> Path | None:
     """
     if not rows:
         return None
-    path = _ensure(SETTINGS.data_dir / "ticks" / symbol / f"{ts:%Y-%m-%d}.parquet")
+    path = _ensure(SETTINGS.data_dir / root / symbol / f"{ts:%Y-%m-%d}.parquet")
     with _lock_for(path):
         new = pd.DataFrame(rows)
         if path.exists():
@@ -533,7 +549,9 @@ def session_reference(symbol: str, now: datetime) -> dict | None:
                 _SESSION_REF[pkey] = last
         if pkey in _SESSION_REF:
             out["prev_session"] = prev
-            out["prev_close"], out["prev_close_ts"] = _SESSION_REF[pkey]
+            px, out["prev_close_ts"] = _SESSION_REF[pkey]
+            # roll depuis cette séance : clôture ramenée au contrat affiché
+            out["prev_close"] = px * _roll_factor(symbol, prev)
     return out
 
 

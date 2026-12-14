@@ -326,6 +326,13 @@ def build_future_universe(code: str, spot: float, access_token: str,
     """Symboles streamer à suivre pour une option sur future (NQ, ES)."""
     from .futopt import fetch_chain_instruments, filter_chain
     chain = fetch_chain_instruments(code, access_token)
+    if not chain.empty:
+        # semaine de roll : `spot` est celui du contrat affiché, les strikes ceux
+        # du contrat livré (cf. gex/contracts.py)
+        from . import contracts
+        active = contracts.table(code, access_token)["active"]
+        chain["strike"] *= chain["underlying_symbol"].map(
+            lambda u: (contracts.stored_ratio(code, u, active) or 1.0) if u else 1.0)
     chain = filter_chain(chain, spot, window, max_days)
     return chain["streamer_symbol"].tolist() if not chain.empty else []
 

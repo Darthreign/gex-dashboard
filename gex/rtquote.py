@@ -72,6 +72,7 @@ def front_quarterly_code(today: date | None = None) -> str:
 # tient mais plus rien n'arrive. Hors séance, l'absence de tick est normale —
 # l'état "dégradé" n'a donc de sens que marché ouvert (cf. status()).
 STALE_S = 30.0
+ROLL_CHECK_S = 900.0         # vérification du contrat actif (cf. _watch_roll)
 # Reconnexion : temporisation croissante, plafonnée.
 BACKOFF_START, BACKOFF_MAX = 2.0, 60.0
 
@@ -203,6 +204,11 @@ def _is_future_key(key: str) -> bool:
 # coup (resolve_symbols, futopt._reference_spot, flowtape._build_universe se
 # suivent à chaque démarrage) : ce cache supprime l'essentiel de ces appels.
 _FUTURE_STREAM_CACHE: dict[str, str] = {}
+# Relecture au plus toutes les 10 min : mémorisé pour toujours, le contrat restait
+# celui du démarrage — décembre après le roll du 13/12/2026, donc un spot 277
+# points sous le prix affiché. Si la relecture échoue, le dernier connu reste.
+_FUTURE_STREAM_AT: dict[str, float] = {}
+FUTURE_STREAM_TTL_S = 600.0
 
 
 def resolve_symbols(access: str) -> dict[str, str]:
@@ -226,7 +232,7 @@ def resolve_symbols(access: str) -> dict[str, str]:
     h = {"Authorization": f"Bearer {access}"}
     for code in {u.future for u in UNDERLYINGS.values() if u.future and u.enabled}:
         cached = _FUTURE_STREAM_CACHE.get(code)
-        if cached:
+        if cached and time.monotonic() - _FUTURE_STREAM_AT.get(code, 0.0) < FUTURE_STREAM_TTL_S:
             out[code] = cached
             continue
         try:
@@ -236,9 +242,16 @@ def resolve_symbols(access: str) -> dict[str, str]:
             items = [i for i in r.json()["data"]["items"] if i.get("active-month")]
             if items:
                 out[code] = _FUTURE_STREAM_CACHE[code] = items[0]["streamer-symbol"]
+                _FUTURE_STREAM_AT[code] = time.monotonic()
+            elif cached:
+                out[code] = cached
             else:
                 log.warning("Aucun contrat actif pour %s — %s exclu du flux", code, code)
         except Exception as exc:  # pragma: no cover - dépend du réseau
+            if cached:
+                out[code] = cached
+                log.warning("Symbole future %s non relu (%s) — dernier connu", code, exc)
+                continue
             log.warning("Symbole future %s non résolu (%s) — exclu du flux "
                         "plutôt que rabattu sur le ticker action homonyme",
                         code, exc)
@@ -335,6 +348,40 @@ class RealtimeQuotes:
             t = self.ticks.get(key)
             return t.last if t else None
 
+    def stream_of(self, key: str) -> str | None:
+        """Symbole dxFeed suivi pour `key` (le contrat, pour un future)."""
+        return next((s for s, k in self._by_stream.items() if k == key), None)
+
+    def _follow(self, symbols: dict[str, str]) -> None:
+        """Adopte la table clé -> symbole. Une clé qui change de contrat (roll)
+        perd sa cotation : un bid de l'ancien et un ask du nouveau feraient un
+        milieu de fourchette qui n'a jamais existé."""
+        with self.lock:
+            before = {k: s for s, k in self._by_stream.items()}
+            for key, stream in symbols.items():
+                if before.get(key, stream) != stream:
+                    log.info("Roll : %s passe de %s à %s", key, before[key], stream)
+                    self.ticks.pop(key, None)
+                    if key in self._bar:
+                        self._done.append((key, self._bar.pop(key)))
+            self._by_stream = {v: k for k, v in symbols.items()}
+
+    async def _watch_roll(self, ws, symbols: dict[str, str]) -> None:
+        """Ferme la connexion quand le courtier change de contrat actif : la
+        reprise (cf. _run) se réabonne au nouveau. Sans cela une connexion stable
+        suivait l'ancien contrat jusqu'au prochain redémarrage."""
+        while True:
+            await asyncio.sleep(ROLL_CHECK_S)
+            try:
+                now = await asyncio.to_thread(
+                    lambda: self._resolve_symbols(self._quote_token()[2]))
+            except Exception as exc:  # noqa: BLE001 — on réessaiera au tour suivant
+                log.warning("Contrats actifs non vérifiés (%s)", exc)
+                continue
+            if any(symbols.get(k, s) != s for k, s in now.items()):
+                await ws.close()
+                return
+
     def status(self, market_open: bool = True) -> tuple[str, str]:
         """(état, détail) — état ∈ off | connected | degraded | disconnected.
 
@@ -380,59 +427,67 @@ class RealtimeQuotes:
 
         token, url, access = self._quote_token()
         symbols = self._resolve_symbols(access)
-        self._by_stream = {v: k for k, v in symbols.items()}
+        self._follow(symbols)
 
         async with websockets.connect(url, max_size=2 ** 22) as ws:
-            async def send(m):
-                await ws.send(json.dumps(m))
+            watch = asyncio.create_task(self._watch_roll(ws, symbols))
+            try:
+                await self._listen(ws, token, symbols)
+            finally:
+                watch.cancel()
 
-            await send({"type": "SETUP", "channel": 0, "version": "0.1-gex",
-                        "keepaliveTimeout": 60, "acceptKeepaliveTimeout": 60})
-            auth_sent = False
-            # FEED_CONFIG n'est PAS un événement unique : le serveur le renvoie
-            # chaque fois que la configuration du feed évolue, y compris APRÈS
-            # notre propre souscription. Sans ce verrou, chaque renvoi
-            # réexpédiait la salve entière — observé le 2026-07-29, trois
-            # salves en 100 ms (cf. les trois "Spot temps réel actif" d'affilée
-            # dans les logs), rejetées par dxFeed en "BAD_ACTION: Your
-            # subscription rate is too high". Régression introduite avec le
-            # passage au format COMPACT : la souscription partait auparavant
-            # sur CHANNEL_OPENED, qui lui n'arrive qu'une fois.
-            subscribed = False
+    async def _listen(self, ws, token: str, symbols: dict[str, str]) -> None:
+        """Authentification, souscription puis écoute jusqu'à la fermeture."""
+        async def send(m):
+            await ws.send(json.dumps(m))
 
-            async for raw in ws:
-                m = json.loads(raw)
-                typ = m.get("type")
+        await send({"type": "SETUP", "channel": 0, "version": "0.1-gex",
+                    "keepaliveTimeout": 60, "acceptKeepaliveTimeout": 60})
+        auth_sent = False
+        # FEED_CONFIG n'est PAS un événement unique : le serveur le renvoie
+        # chaque fois que la configuration du feed évolue, y compris APRÈS
+        # notre propre souscription. Sans ce verrou, chaque renvoi
+        # réexpédiait la salve entière — observé le 2026-07-29, trois
+        # salves en 100 ms (cf. les trois "Spot temps réel actif" d'affilée
+        # dans les logs), rejetées par dxFeed en "BAD_ACTION: Your
+        # subscription rate is too high". Régression introduite avec le
+        # passage au format COMPACT : la souscription partait auparavant
+        # sur CHANNEL_OPENED, qui lui n'arrive qu'une fois.
+        subscribed = False
 
-                if typ == "AUTH_STATE":
-                    state = m.get("state")
-                    # Un premier UNAUTHORIZED précède TOUJOURS l'authentification :
-                    # c'est l'invitation à envoyer le jeton, pas un refus.
-                    if state == "UNAUTHORIZED" and not auth_sent:
-                        auth_sent = True
-                        await send({"type": "AUTH", "channel": 0, "token": token})
-                    elif state == "UNAUTHORIZED":
-                        raise RuntimeError("jeton dxFeed refusé")
-                    elif state == "AUTHORIZED":
-                        await send({"type": "CHANNEL_REQUEST", "channel": 1,
-                                    "service": "FEED",
-                                    "parameters": {"contract": "AUTO"}})
-                elif typ == "CHANNEL_OPENED":
-                    await send(feed_setup_message(1, spot_aggregation()))
-                elif typ == "FEED_CONFIG" and not subscribed:
-                    subscribed = True
-                    subs = [{"type": "Quote", "symbol": s} for s in symbols.values()]
-                    subs += [{"type": "Trade", "symbol": s} for s in symbols.values()]
-                    await send({"type": "FEED_SUBSCRIPTION", "channel": 1, "add": subs})
-                    self._state = "connected"
-                    self._detail = ""
-                    log.info("Spot temps réel actif sur %s", ", ".join(symbols))
-                elif typ == "FEED_DATA":
-                    self._ingest(decode_compact_feed_data(m.get("data") or []))
-                elif typ == "KEEPALIVE":
-                    await send({"type": "KEEPALIVE", "channel": 0})
-                elif typ == "ERROR":
-                    log.warning("dxFeed ERROR : %s", str(m)[:200])
+        async for raw in ws:
+            m = json.loads(raw)
+            typ = m.get("type")
+
+            if typ == "AUTH_STATE":
+                state = m.get("state")
+                # Un premier UNAUTHORIZED précède TOUJOURS l'authentification :
+                # c'est l'invitation à envoyer le jeton, pas un refus.
+                if state == "UNAUTHORIZED" and not auth_sent:
+                    auth_sent = True
+                    await send({"type": "AUTH", "channel": 0, "token": token})
+                elif state == "UNAUTHORIZED":
+                    raise RuntimeError("jeton dxFeed refusé")
+                elif state == "AUTHORIZED":
+                    await send({"type": "CHANNEL_REQUEST", "channel": 1,
+                                "service": "FEED",
+                                "parameters": {"contract": "AUTO"}})
+            elif typ == "CHANNEL_OPENED":
+                await send(feed_setup_message(1, spot_aggregation()))
+            elif typ == "FEED_CONFIG" and not subscribed:
+                subscribed = True
+                subs = [{"type": "Quote", "symbol": s} for s in symbols.values()]
+                subs += [{"type": "Trade", "symbol": s} for s in symbols.values()]
+                await send({"type": "FEED_SUBSCRIPTION", "channel": 1, "add": subs})
+                self._state = "connected"
+                self._detail = ""
+                log.info("Spot temps réel actif sur %s", ", ".join(symbols))
+            elif typ == "FEED_DATA":
+                self._ingest(decode_compact_feed_data(m.get("data") or []))
+            elif typ == "KEEPALIVE":
+                await send({"type": "KEEPALIVE", "channel": 0})
+            elif typ == "ERROR":
+                log.warning("dxFeed ERROR : %s", str(m)[:200])
 
     def _ingest(self, data: list) -> None:
         now = time.time()

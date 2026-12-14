@@ -61,6 +61,17 @@ def _live_spot(symbol: str) -> float | None:
         return tick.price
 
 
+def _same_contract(symbol: str, df) -> bool:
+    """Le spot live et la chaîne portent-ils sur le même contrat ? Faux quelques
+    minutes au moment du roll, quand l'un a basculé et pas encore l'autre."""
+    if "quote_contract" not in df.columns or df.empty:
+        return True
+    from .contracts import short_symbol
+    from .rtquote import QUOTES
+    followed = short_symbol(QUOTES.stream_of(symbol))
+    return followed is None or followed == df["quote_contract"].iloc[0]
+
+
 def _volumes() -> dict[str, float]:
     from .flowtape import TAPE
     fn = getattr(TAPE, "contract_volumes", None)
@@ -94,6 +105,8 @@ def view(key: str, symbol: str, state, lock):
         return hit[4]                    # cas courant : rien à faire
     spot = _live_spot(symbol)
     if not spot or not snap.spot or abs(spot / snap.spot - 1) > MAX_SPOT_JUMP:
+        return state
+    if not _same_contract(symbol, df):
         return state
     vols = _volumes()
     streams = df["streamer_symbol"]

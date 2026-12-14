@@ -114,6 +114,7 @@ def test_pull_native_options_cache_frais_evite_la_collecte_live(tmp_path, monkey
     now = datetime.now(ET)
     wide = _native_chain()                  # une collecte LARGE : échéances à 10 jours
     wide["expiry"] = now.date() + timedelta(days=10)
+    wide["quote_contract"] = "/NQH7"        # collectée depuis la conversion au roll (14/12/2026)
     monkeypatch.setattr(scheduler, "_WIDE", {})
     fresh_ts = now - timedelta(seconds=60)
     store.save_snapshot("NQ", wide, fresh_ts)

@@ -172,7 +172,12 @@ def _session_context(symbol: str, day: str, rev_threshold: float | None = None) 
             reg = store.regular_close(prior) if equity else None
             if equity and reg is None:
                 continue
-            prev_close = reg[0] if reg else float(prior.sort_values("timestamp")["close"].iloc[-1])
+            if reg:
+                prev_close = reg[0]
+            else:
+                end = prior.sort_values("timestamp").iloc[-1]
+                # roll entre les deux séances : clôture ramenée au contrat affiché
+                prev_close = float(end["close"]) * store._roll_factor(symbol, end["timestamp"])
         ranges.append(float(prior["high"].max() - prior["low"].min()))
         if len(ranges) >= 14:
             break

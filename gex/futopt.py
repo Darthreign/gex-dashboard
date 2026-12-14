@@ -11,9 +11,11 @@ strikes que sur l'indice cash.
 
 Différence de contrat à ne pas oublier : le multiplicateur est celui du
 FUTURE sous-jacent (20 $/point pour NQ, 50 $/point pour ES), pas 100 comme
-les indices CBOE. Les options hebdomadaires livrent dans le contrat actif
-(`future-price-ratio` = 1.0, vérifié via l'API) : le spot de référence est
-donc celui du future, pas un cash inexistant.
+les indices CBOE. Les options hebdomadaires livrent dans le contrat trimestriel
+en cours (`future-price-ratio` = 1.0, vérifié via l'API) : le spot de référence
+est donc celui du future, pas un cash inexistant. La semaine du roll, ce
+contrat n'est plus celui affiché : strikes et primes sont alors ramenés au
+contrat affiché (cf. `to_active_contract`, gex/contracts.py).
 
 Le calcul lui-même réutilise `metrics.top_gex_levels`, `key_levels`,
 `zero_gamma`, `gex_at_spot` : la chaîne native est construite avec exactement
@@ -38,7 +40,7 @@ import numpy as np
 import pandas as pd
 import requests
 
-from . import greeks, store
+from . import contracts, greeks, store
 from . import rates
 from .metrics import (ET, YEAR_SECONDS, am_settled, calibrate_chain, seconds_to_expiry,
                       t_var_years)
@@ -436,6 +438,13 @@ def enrich_native(chain: pd.DataFrame, raw: dict[str, dict], spot: float,
     df["volume"] = df["volume"].fillna(0.0)
     df["bid"] = df["bid"].fillna(0.0)
     df["ask"] = df["ask"].fillna(0.0)
+    # Options du contrat sortant (semaine de roll) : primes dans l'échelle du
+    # contrat affiché, comme leurs strikes (cf. to_active_contract).
+    ratio = df["roll_ratio"].to_numpy(dtype=float) if "roll_ratio" in df else 1.0
+    df["bid"] *= ratio
+    df["ask"] *= ratio
+    # dans l'autre sens pour le multiplicateur : les dollars ne changent pas
+    df["multiplier"] = float(multiplier) / ratio
 
     secs = seconds_to_expiry(pd.Series(df["expiry"]), now_et, am_settled(df))
     df = df[secs > 0].reset_index(drop=True)
@@ -449,7 +458,6 @@ def enrich_native(chain: pd.DataFrame, raw: dict[str, dict], spot: float,
     # du Black-76 — que l'ancien BS à q=0 ignorait.
     df = calibrate_chain(df, spot, r)
 
-    df["multiplier"] = float(multiplier)
     return apply_greeks(df, spot, r)
 
 
@@ -513,11 +521,14 @@ def reprice_native(df: pd.DataFrame, spot: float, now_et: datetime | None = None
     return apply_greeks(out, spot, rates.current_rate())
 
 
-def _reference_spot(product_code: str, access_token: str) -> float | None:
+def _reference_spot(product_code: str, access_token: str,
+                    streamer: str | None = None) -> float | None:
     """Spot du future actif : celui du flux temps réel si disponible, sinon un
-    Quote ponctuel sur le contrat actif lui-même."""
+    Quote ponctuel sur le contrat actif lui-même. `streamer` : contrat exigé —
+    le flux n'est pas lu s'il suit encore l'ancien contrat (jour du roll)."""
+    followed = QUOTES.stream_of(product_code)
     live = QUOTES.price(product_code)
-    if live:
+    if live and (streamer is None or followed in (None, streamer)):
         return live
     r = requests.get(FUTURES_URL, params={"product-code": product_code},
                      headers={"Authorization": f"Bearer {access_token}"}, timeout=30)
@@ -541,6 +552,60 @@ def _reference_spot(product_code: str, access_token: str) -> float | None:
     return None
 
 
+def contract_ratios(product_code: str, chain: pd.DataFrame, access_token: str,
+                    table: dict) -> dict[str, float]:
+    """{contrat de livraison: rapport contrat affiché / contrat de livraison}.
+
+    Hors semaine de roll tous les strikes livrent le contrat affiché : aucun
+    appel. Sinon les deux contrats sont cotés ENSEMBLE ; un contrat dont le
+    rapport reste inconnu est absent du résultat (ses options sont écartées
+    plutôt que tracées au mauvais prix)."""
+    active = table.get("active")
+    if not active or "underlying_symbol" not in chain:
+        return {}
+    streams = table["streamers"]
+    others = [u for u in chain["underlying_symbol"].dropna().unique() if u != active]
+    out = {active: 1.0}
+    quoted: dict = {}
+    wanted = [streams[u] for u in [active, *others] if u in streams]
+    if others and active in streams:
+        def _done(got: dict) -> bool:
+            return all(contracts.mid(got.get(s)) for s in wanted)
+        try:
+            quoted = asyncio.run(_collect(wanted, events=("Quote",), early_stop=_done))
+        except Exception:  # noqa: BLE001 — repli sur le dernier rapport connu
+            log.exception("%s : cotation des deux contrats impossible", product_code)
+    new = contracts.mid(quoted.get(streams.get(active)))
+    for u in others:
+        old = contracts.mid(quoted.get(streams.get(u)))
+        ratio = contracts.note_ratio(product_code, u, active,
+                                     new / old if new and old else None)
+        if ratio is None:
+            log.warning("%s : rapport %s/%s inconnu, options écartées", product_code, active, u)
+        else:
+            out[u] = ratio
+    return out
+
+
+def to_active_contract(chain: pd.DataFrame, ratios: dict[str, float],
+                       active: str | None) -> pd.DataFrame:
+    """Strikes exprimés dans le prix du contrat affiché (cf. gex/contracts.py).
+    `strike_native` garde le strike coté, `roll_ratio` le rapport appliqué et
+    `quote_contract` le contrat de référence de toute la chaîne."""
+    if not ratios:
+        return chain
+    out = chain.copy()
+    out["roll_ratio"] = out["underlying_symbol"].map(ratios).astype(float)
+    out.loc[out["underlying_symbol"].isna(), "roll_ratio"] = 1.0
+    out = out[out["roll_ratio"].notna()].reset_index(drop=True)
+    out["strike_native"] = out["strike"]
+    rolled = out["roll_ratio"] != 1.0
+    # au quart de point, le pas de cotation commun à NQ et ES
+    out.loc[rolled, "strike"] = (out["strike"] * out["roll_ratio"] * 4).round()[rolled] / 4
+    out["quote_contract"] = active
+    return out
+
+
 def build_native_chain(product_code: str, window: float = DEFAULT_WINDOW,
                        max_days: int = DEFAULT_MAX_DAYS,
                        trading_days: int | None = None) -> pd.DataFrame | None:
@@ -552,7 +617,9 @@ def build_native_chain(product_code: str, window: float = DEFAULT_WINDOW,
     rapide, au lieu des `max_days` calendaires de la collecte large.
     """
     _, _, access = quote_token()
-    spot = _reference_spot(product_code, access)
+    table = contracts.table(product_code, access)
+    active = table["active"]
+    spot = _reference_spot(product_code, access, table["streamers"].get(active))
     if not spot:
         log.warning("%s : spot indisponible, chaîne native abandonnée", product_code)
         return None
@@ -562,6 +629,10 @@ def build_native_chain(product_code: str, window: float = DEFAULT_WINDOW,
         return None
 
     chain = fetch_chain_instruments(product_code, access)
+    # échéances d'abord : le rapport n'est mesuré que si une option RETENUE livre
+    # un autre contrat que celui affiché
+    chain = filter_chain(chain, spot, window + contracts.RATIO_MAX_GAP, max_days, trading_days)
+    chain = to_active_contract(chain, contract_ratios(product_code, chain, access, table), active)
     chain = filter_chain(chain, spot, window, max_days, trading_days)
     if chain.empty:
         log.warning("%s : aucun contrat dans la fenêtre", product_code)

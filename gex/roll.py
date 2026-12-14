@@ -84,6 +84,30 @@ def resolve_pair(code: str, access: str) -> list[tuple[str, str]]:
     return out
 
 
+def resolve_outgoing(code: str, access: str) -> tuple[str, str] | None:
+    """Contrat que le courtier vient de quitter et qui cote encore : celui qui
+    échoit juste avant le contrat actif. None le reste du temps.
+
+    Le courtier roule un dimanche soir, alors que l'ancien contrat porte encore
+    l'essentiel du volume (97 % du NQ le vendredi 11/12/2026) : sans lui, ses
+    derniers jours manquaient à l'historique."""
+    r = requests.get(FUTURES_URL, params={"product-code": code},
+                     headers={"Authorization": f"Bearer {access}"}, timeout=30)
+    r.raise_for_status()
+    items = [i for i in r.json()["data"]["items"]
+             if i.get("streamer-symbol") and i.get("expiration-date")]
+    active = next((i["expiration-date"] for i in items if i.get("active-month")), None)
+    if active is None:
+        return None
+    today = date.today().isoformat()
+    older = [i for i in items if today <= i["expiration-date"] < active
+             and not i.get("is-closing-only")]
+    if not older:
+        return None
+    i = max(older, key=lambda i: i["expiration-date"])
+    return i["streamer-symbol"], i.get("symbol") or i["streamer-symbol"]
+
+
 def record_volumes(symbol: str, session: str, per_contract: dict[str, float]) -> None:
     """Cumule le volume traité par contrat sur une séance (appelé à chaque
     flush). C'est cette mémoire qui fournira « le volume de la veille »."""

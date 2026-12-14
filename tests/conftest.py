@@ -28,3 +28,11 @@ def _environnement_isole(monkeypatch):
     monkeypatch.setattr(capturebus, "_env", _env_sans_registre)
     if hasattr(tt_auth, "_env"):
         monkeypatch.setattr(tt_auth, "_env", _env_sans_registre)
+
+
+@pytest.fixture(autouse=True)
+def _donnees_jetables(monkeypatch, tmp_path):
+    """Aucun test ne lit ni n'écrit dans le vrai dossier data/ : le 14/12/2026, un
+    fichier de test mal isolé a ajouté de faux ticks à la capture du jour."""
+    from gex.config import SETTINGS
+    monkeypatch.setattr(SETTINGS, "data_dir", tmp_path)
