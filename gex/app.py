@@ -3034,22 +3034,14 @@ def _notional_totals(tables: dict | None) -> dict:
 
 
 def _chain_contract(symbol: str) -> str | None:
-    """Contrat dans lequel sont les strikes de la chaîne NQ / ES affichée :
-    `quote_contract` depuis la conversion au roll, sinon le contrat livré si
-    toutes les options portent sur le même. None pour un sous-jacent cash."""
+    """Contrat dans lequel sont les strikes de la chaîne NQ / ES affichée, None
+    pour un sous-jacent cash (cf. contracts.chain_contract)."""
     if symbol not in ("NQ", "ES"):
         return None
     st = chain_state(symbol)
     with STATE.lock:
         df = getattr(st, "enriched", None)
-    if df is None or df.empty:
-        return None
-    if "quote_contract" in df.columns:
-        return str(df["quote_contract"].iloc[0])
-    if "underlying_symbol" not in df.columns:
-        return None
-    known = df["underlying_symbol"].dropna().unique()
-    return str(known[0]) if len(known) == 1 else None
+    return contracts.chain_contract(df)
 
 
 def scalp_feed_levels(symbol: str) -> dict | None:
@@ -4087,7 +4079,7 @@ def night_spot(symbol: str) -> float | None:
     if not f:
         return None
     if symbol == fut:
-        return f
+        return contracts.in_contract(symbol, f, _chain_contract(symbol))
     xf, ratio, mode = _transform_for(symbol, fut)
     if mode == "basis":
         return f - xf(0.0)

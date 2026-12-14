@@ -187,6 +187,20 @@ def feed_fields(product: str, contract: str | None, today: date | None = None) -
     return out
 
 
+def chain_contract(df) -> str | None:
+    """Contrat dans lequel sont les strikes d'une chaîne NQ / ES : `quote_contract`
+    depuis la conversion au roll, sinon le contrat livré si toutes les options
+    portent sur le même. None pour un sous-jacent cash."""
+    if df is None or df.empty:
+        return None
+    if "quote_contract" in df.columns:
+        return str(df["quote_contract"].iloc[0])
+    if "underlying_symbol" not in df.columns:
+        return None
+    known = df["underlying_symbol"].dropna().unique()
+    return str(known[0]) if len(known) == 1 and str(known[0]).startswith("/") else None
+
+
 def in_contract(product: str, price: float, contract: str | None) -> float:
     """Prix du contrat affiché ramené à `contract` si celui-ci est le contrat
     quitté au dernier roll (chaîne pas encore convertie) ; inchangé sinon."""

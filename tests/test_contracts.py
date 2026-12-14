@@ -217,6 +217,10 @@ def test_vue_live_refusee_entre_deux_contrats(monkeypatch):
     assert not livechain._same_contract("NQ", df)
     monkeypatch.setattr(rtquote.QUOTES, "_by_stream", {"/NQZ26:XCME": "NQ"})
     assert livechain._same_contract("NQ", df)
+    # chaîne collectée avant la conversion (pas de `quote_contract`) : même règle
+    monkeypatch.setattr(rtquote.QUOTES, "_by_stream", {"/NQH27:XCME": "NQ"})
+    assert not livechain._same_contract("NQ", _chain(26340.0))
+    assert livechain._same_contract("SPX", _chain(7080.0, "SPXW"))
     assert livechain._same_contract("SPX", pd.DataFrame({"strike": [1.0]}))
 
 

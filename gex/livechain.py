@@ -64,12 +64,11 @@ def _live_spot(symbol: str) -> float | None:
 def _same_contract(symbol: str, df) -> bool:
     """Le spot live et la chaîne portent-ils sur le même contrat ? Faux quelques
     minutes au moment du roll, quand l'un a basculé et pas encore l'autre."""
-    if "quote_contract" not in df.columns or df.empty:
-        return True
-    from .contracts import short_symbol
+    from .contracts import chain_contract, short_symbol
     from .rtquote import QUOTES
+    chain = chain_contract(df)
     followed = short_symbol(QUOTES.stream_of(symbol))
-    return followed is None or followed == df["quote_contract"].iloc[0]
+    return chain is None or followed is None or followed == chain
 
 
 def _volumes() -> dict[str, float]:
