@@ -374,3 +374,12 @@ def test_contrat_de_la_chaine_affichee(monkeypatch):
     st.enriched = futopt.to_active_contract(_chain(26340.0), {"/NQZ6": R}, "/NQH7")
     assert app._chain_contract("NQ") == "/NQH7"
     assert app._chain_contract("SPX") is None
+
+
+def test_cloture_de_reference_dans_le_contrat_de_la_chaine(monkeypatch):
+    _roll()
+    monkeypatch.setattr(store, "previous_close_spot", lambda s: 26000.0 * R)
+    monkeypatch.setattr(app, "_chain_contract", lambda s: "/NQZ6")
+    assert app.ref_spot("NQ", 1.0) == pytest.approx(26000.0)
+    monkeypatch.setattr(app, "_chain_contract", lambda s: "/NQH7")
+    assert app.ref_spot("NQ", 1.0) == pytest.approx(26000.0 * R)

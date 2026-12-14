@@ -187,6 +187,15 @@ def feed_fields(product: str, contract: str | None, today: date | None = None) -
     return out
 
 
+def in_contract(product: str, price: float, contract: str | None) -> float:
+    """Prix du contrat affiché ramené à `contract` si celui-ci est le contrat
+    quitté au dernier roll (chaîne pas encore convertie) ; inchangé sinon."""
+    rolls = load().get(product) or []
+    if rolls and rolls[-1]["from"] == contract:
+        return price / float(rolls[-1]["ratio"])
+    return price
+
+
 def factor_since(product: str, session: str) -> float:
     """Rapport à appliquer à un prix de la séance `session` pour l'exprimer dans
     le contrat affiché aujourd'hui (1.0 s'il n'y a pas eu de roll depuis)."""

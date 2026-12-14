@@ -4058,7 +4058,11 @@ def ref_spot(symbol: str, fallback: float) -> float:
     L'évaluer au spot courant ferait glisser les murs avec le prix — ils
     désigneraient alors l'endroit où est le marché, pas une zone de couverture.
     """
-    return store.previous_close_spot(symbol) or fallback
+    close = store.previous_close_spot(symbol)
+    if not close:
+        return fallback
+    # le roll peut être connu avant que la chaîne affichée ne soit convertie
+    return contracts.in_contract(symbol, close, _chain_contract(symbol))
 
 
 # Future qui donne le prix de nuit d'un sous-jacent (côté des murs hors séance).
