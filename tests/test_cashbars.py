@@ -247,7 +247,8 @@ def test_grille_des_strikes(monkeypatch):
         "expiry": [date(2026, 11, 11), date(2026, 11, 11), date(2026, 11, 11), date(2026, 12, 18),
                    date(2026, 12, 18)],
         "open_interest": [100.0, 40.0, 10.0, 5.0, 0.0],
-        "gex": [3e6, -1e6, 2e5, 1e5, 0.0]})
+        "gex": [3e6, -1e6, 2e5, 1e5, 0.0],
+        "dex": [-5e6, 2e6, -4e5, -3e5, 0.0]})
     st = SimpleNamespace(enriched=df, snapshot=SimpleNamespace(spot=694.0))
     monkeypatch.setattr(app, "chain_state", lambda u: st)
     monkeypatch.setattr(app, "_scalp_as_of", lambda u: "2026-11-11T19:49:07Z")
@@ -255,9 +256,9 @@ def test_grille_des_strikes(monkeypatch):
     m = app.scalp_feed_strikes("NQ", "QQQ")
     assert (m["symbol"], m["underlying"], m["expiry_0dte"]) == ("NQ", "QQQ", "2026-11-11")
     assert m["columns"] == ["strike", "call_oi", "put_oi", "gex", "call_oi_0dte", "put_oi_0dte",
-                            "gex_0dte"]
-    assert m["rows"] == [[690.0, 100, 40, 2000000, 100, 40, 2000000],
-                         [700.0, 15, 0, 300000, 10, 0, 200000]]       # 710 : aucun OI, écarté
+                            "gex_0dte", "dex", "dex_0dte"]           # dex ajoutés à la fin
+    assert m["rows"] == [[690.0, 100, 40, 2000000, 100, 40, 2000000, -3000000, -3000000],
+                         [700.0, 15, 0, 300000, 10, 0, 200000, -700000, -400000]]       # 710 : aucun OI, écarté
     st.enriched = df.iloc[:1]
     assert app.scalp_feed_strikes("NQ", "QQQ")["rows"] == m["rows"]   # en cache 5 min
 

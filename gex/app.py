@@ -3259,7 +3259,12 @@ def scalp_feed_linked(symbol: str, underlying: str) -> dict | None:
 # par jour ; seul le gamma glisse avec le prix.
 LINKED_STRIKES_TTL_S = 300.0
 LINKED_STRIKES_INTERVAL_S = 60.0
-STRIKES_COLUMNS = ["strike", "call_oi", "put_oi", "gex", "call_oi_0dte", "put_oi_0dte", "gex_0dte"]
+# dex : dollars de delta des dealers, -delta × OI × multiplicateur × spot (cf.
+# metrics.py) — dealers supposés vendeurs des calls ET des puts, convention du DEX
+# total de Gex, différente de celle du gex de la même grille. Colonnes ajoutées en
+# fin de liste le 19/12/2026 : le client lit par nom de colonne.
+STRIKES_COLUMNS = ["strike", "call_oi", "put_oi", "gex", "call_oi_0dte", "put_oi_0dte",
+                   "gex_0dte", "dex", "dex_0dte"]
 _LINKED_STRIKES: dict[str, tuple[float, dict]] = {}
 
 
@@ -3284,10 +3289,12 @@ def scalp_feed_strikes(symbol: str, underlying: str) -> dict | None:
             return pd.DataFrame({
                 "call_oi": d["open_interest"].where(calls, 0.0).groupby(d["strike"]).sum(),
                 "put_oi": d["open_interest"].where(~calls, 0.0).groupby(d["strike"]).sum(),
-                "gex": d["gex"].groupby(d["strike"]).sum()})
+                "gex": d["gex"].groupby(d["strike"]).sum(),
+                "dex": d["dex"].groupby(d["strike"]).sum()})
         near = df["expiry"].min()
         grid = per_strike(df).join(per_strike(df[df["expiry"] == near]).add_suffix("_0dte")).fillna(0.0)
         grid = grid[(grid["call_oi"] + grid["put_oi"]) > 0].round(0).astype("int64")
+        grid = grid[STRIKES_COLUMNS[1:]]
         hit = (now, {"as_of": _scalp_as_of(underlying), "expiry_0dte": str(near)[:10],
                      "columns": STRIKES_COLUMNS,
                      "rows": [[float(k), *map(int, r)] for k, r in zip(grid.index, grid.to_numpy())]})
