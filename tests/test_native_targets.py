@@ -43,9 +43,21 @@ def test_pull_all_ignore_les_cibles_futopt(monkeypatch):
     monkeypatch.setattr(scheduler, "market_is_open", lambda *a, **k: True)
     monkeypatch.setattr(scheduler, "pull_symbol",
                         lambda key, **kw: called.append(key))
+    monkeypatch.setattr(scheduler, "pull_vix", lambda: None)
+    monkeypatch.setattr(scheduler.SETTINGS, "cboe_enabled", True)
     scheduler.pull_all(force=True)
     assert "NQ" not in called and "ES" not in called
     assert "SPX" in called and "NDX" in called
+
+
+def test_source_cboe_coupee_aucun_appel(monkeypatch):
+    """Depuis le 20/11/2026 l'adresse CBOE répond 403 : réglage coupé, plus
+    aucune tentative (ni chaînes, ni VIX), même en collecte forcée."""
+    monkeypatch.setattr(scheduler.SETTINGS, "cboe_enabled", False)
+    monkeypatch.setattr(scheduler, "pull_symbol", lambda key, **kw: 1 / 0)
+    monkeypatch.setattr(scheduler, "fetch_index_spot", lambda sym: 1 / 0)
+    scheduler.pull_all(force=True)
+    scheduler.pull_vix()
 
 
 def test_build_native_summary_colonnes_exploitables():
@@ -100,9 +112,13 @@ def test_pull_native_options_cache_frais_evite_la_collecte_live(tmp_path, monkey
                         lambda code, **kw: called.append(code) or _native_chain())
 
     now = datetime.now(ET)
+    wide = _native_chain()                  # une collecte LARGE : échéances à 10 jours
+    wide["expiry"] = now.date() + timedelta(days=10)
+    wide["quote_contract"] = "/NQH7"        # collectée depuis la conversion au roll (14/12/2026)
+    monkeypatch.setattr(scheduler, "_WIDE", {})
     fresh_ts = now - timedelta(seconds=60)
-    store.save_snapshot("NQ", _native_chain(), fresh_ts)
-    store.save_snapshot("ES", _native_chain(), fresh_ts)
+    store.save_snapshot("NQ", wide, fresh_ts)
+    store.save_snapshot("ES", wide, fresh_ts)
 
     scheduler.pull_native_options()
 
@@ -134,3 +150,16 @@ def test_pull_native_options_cache_perime_relance_la_collecte(tmp_path, monkeypa
     scheduler.pull_native_options()
 
     assert called == ["NQ", "ES"]
+
+
+def test_les_constituants_ne_sont_plus_collectes(monkeypatch):
+    """Aucun calcul ne lisait leurs chaines : seuls leurs prix servent, et ils
+    viennent du flux temps reel. Meme source CBOE retablie, on ne les pulle plus."""
+    called = []
+    monkeypatch.setattr(scheduler, "market_is_open", lambda *a, **k: True)
+    monkeypatch.setattr(scheduler, "pull_symbol", lambda key, **kw: called.append(key))
+    monkeypatch.setattr(scheduler, "pull_vix", lambda: None)
+    monkeypatch.setattr(scheduler.SETTINGS, "cboe_enabled", True)
+    scheduler.pull_all(force=True)
+    constituants = {k for k, u in scheduler.UNDERLYINGS.items() if u.role == "constituent"}
+    assert constituants and not constituants & set(called)

@@ -15,7 +15,7 @@ from datetime import UTC, datetime, time, timedelta
 import pandas as pd
 from apscheduler.schedulers.background import BackgroundScheduler
 
-from . import backup, flowtape, idxopt, metrics, rates, roll, store
+from . import contracts, flowtape, idxopt, metrics, rates, roll, store, vxn
 from .config import SETTINGS, UNDERLYINGS
 from .ingest import ChainSnapshot, fetch_chain, fetch_index_spot
 from .metrics import ET, SummaryMetrics
@@ -56,6 +56,28 @@ class GlobalState:
 
 STATE = GlobalState()
 
+# Processus MOTEUR (cf. gex/livestate.py) : chaque mise à jour de STATE est
+# aussi publiée pour le(s) processus web. Activé par gex.capture en mode moteur.
+PUBLISH_STATE = False
+
+
+def set_state(key: str, snap: ChainSnapshot, enriched: pd.DataFrame,
+              summary: SummaryMetrics) -> None:
+    """Seul point d'écriture d'une chaîne dans STATE (et de sa publication)."""
+    st = STATE.get(key)
+    with STATE.lock:
+        st.snapshot = snap
+        st.enriched = enriched
+        st.summary = summary
+        st.last_feed_ts = snap.feed_timestamp
+        STATE.last_error = None
+    if PUBLISH_STATE:
+        from . import livestate
+        try:
+            livestate.publish_state(key, snap, enriched, summary)
+        except Exception:  # noqa: BLE001 — la publication ne doit pas casser l'ingestion
+            log.exception("Publication de l'état %s échouée", key)
+
 
 def pull_symbol(symbol: str, persist_snapshot: bool) -> None:
     u = UNDERLYINGS[symbol]
@@ -82,12 +104,7 @@ def pull_symbol(symbol: str, persist_snapshot: bool) -> None:
         store.save_snapshot(symbol, enriched, now)
         store.append_history(summary.as_row())
 
-    with STATE.lock:
-        st.snapshot = snap
-        st.enriched = enriched
-        st.summary = summary
-        st.last_feed_ts = snap.feed_timestamp
-        STATE.last_error = None
+    set_state(symbol, snap, enriched, summary)
     log.info(
         "%s pull ok — spot=%.2f netGEX=%.2f Bn zeroG=%s basis=%s",
         symbol, snap.spot, summary.net_gex / 1e9,
@@ -118,8 +135,7 @@ _CADENCE = _Cadence()
 # Les constituants suivent leur propre horloge : leurs murs reposent sur l'open
 # interest, publié une fois par jour, donc les puller au rythme des cibles
 # n'apporterait rien et quadruplerait la charge.
-_CONSTITUENT_CADENCE = _Cadence(SETTINGS.constituent_interval_s)
-_CONSTITUENT_SNAPSHOT = _Cadence(SETTINGS.constituent_snapshot_interval_s)
+_VIX_CADENCE = _Cadence(SETTINGS.constituent_interval_s)
 
 
 def pull_vix() -> None:
@@ -127,6 +143,8 @@ def pull_vix() -> None:
     sous-jacent analysé, juste un spot horodaté — cf. store.append_index_spot.
     Cadence alignée sur les constituants (~10 min), un signal de fond n'a pas
     besoin d'une résolution à la minute."""
+    if not SETTINGS.cboe_enabled:
+        return
     try:
         spot, ts = fetch_index_spot("_VIX")
         store.append_index_spot("vix", {"timestamp": ts, "vix": spot})
@@ -135,11 +153,12 @@ def pull_vix() -> None:
 
 
 def pull_all(force: bool = False) -> None:
+    if not SETTINGS.cboe_enabled:
+        return                      # source coupée, cf. config.Settings.cboe_enabled
     if SETTINGS.market_hours_only and not market_is_open() and not force:
         return
     persist = _CADENCE.tick()
-    due = _CONSTITUENT_CADENCE.tick()
-    persist_constituent = _CONSTITUENT_SNAPSHOT.tick()
+    due = _VIX_CADENCE.tick()
     if due or force:
         pull_vix()
     for key, u in UNDERLYINGS.items():
@@ -153,12 +172,13 @@ def pull_all(force: bool = False) -> None:
             # collecte native séparée (pull_native_options) : une chaîne
             # coûte ~90 s, incompatible avec cette boucle à 60 s
             continue
-        is_constituent = u.role == "constituent"
-        if is_constituent and not (due or force):
+        if u.role == "constituent":
+            # Chaînes des constituants : plus collectées (22/11/2026). Aucun
+            # calcul ne les lisait ; seuls leurs PRIX servent (participation du
+            # brief), et ils viennent du flux dxFeed, pas d'ici.
             continue
         try:
-            pull_symbol(key, persist_snapshot=(persist_constituent if is_constituent
-                                               else persist))
+            pull_symbol(key, persist_snapshot=persist)
         except Exception as e:  # noqa: BLE001 — la boucle doit survivre
             log.exception("Échec pull %s", key)
             with STATE.lock:
@@ -170,22 +190,25 @@ def push_data_repo() -> None:
     clôture — backup hors-machine des données non reconstituables."""
     import subprocess
 
+    # Lancé par pythonw (sans console) : sans ce drapeau, Windows ouvre une
+    # fenêtre de console visible à chaque appel de git.
+    def git(*args, **kw):
+        return subprocess.run(["git", "-C", str(repo), *args],
+                              creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0), **kw)
+
     repo = SETTINGS.data_dir
     if not SETTINGS.auto_push_data or not (repo / ".git").exists():
         return
     day = datetime.now(ET).strftime("%Y-%m-%d")
     try:
-        subprocess.run(["git", "-C", str(repo), "add", "-A"], check=True, capture_output=True)
-        diff = subprocess.run(["git", "-C", str(repo), "diff", "--cached", "--quiet"])
+        git("add", "-A", check=True, capture_output=True)
+        diff = git("diff", "--cached", "--quiet")
         if diff.returncode == 0:
             return  # rien de nouveau
-        subprocess.run(["git", "-C", str(repo), "commit", "-m", f"data {day}"],
-                       check=True, capture_output=True)
-        has_remote = subprocess.run(["git", "-C", str(repo), "remote"],
-                                    capture_output=True, text=True).stdout.strip()
+        git("commit", "-m", f"data {day}", check=True, capture_output=True)
+        has_remote = git("remote", capture_output=True, text=True).stdout.strip()
         if has_remote:
-            subprocess.run(["git", "-C", str(repo), "push"], check=True,
-                           capture_output=True, timeout=120)
+            git("push", check=True, capture_output=True, timeout=120)
             log.info("Repo data poussé (%s)", day)
         else:
             log.info("Repo data commité localement (%s, pas de remote)", day)
@@ -245,13 +268,52 @@ def _seed_native_state(code: str, df: pd.DataFrame, ts: datetime) -> SummaryMetr
     """Construit (ChainSnapshot, SummaryMetrics) depuis `df`/`ts` et peuple
     STATE — factorisé entre le chemin cache et le chemin collecte live."""
     snap, summary = build_native_summary(code, df, ts)
-    st = STATE.get(code)
-    with STATE.lock:
-        st.snapshot = snap
-        st.enriched = df
-        st.summary = summary
-        st.last_feed_ts = snap.feed_timestamp
+    set_state(code, snap, df, summary)
     return summary
+
+
+# Dernière chaîne LARGE (14 j) de NQ / ES : ses échéances lointaines complètent
+# chaque collecte rapide (cf. with_far_expiries).
+_WIDE: dict[str, tuple[pd.DataFrame, datetime]] = {}
+# Du vendredi 14h au dimanche 18h30, plus une marge : au-delà, on n'en veut plus.
+WIDE_MAX_AGE = timedelta(days=4)
+
+
+def _is_wide(df: pd.DataFrame, now_et: datetime) -> bool:
+    """Vrai si la chaîne va au-delà de la fenêtre de la collecte rapide."""
+    return bool(df["expiry"].max() > futopt._trading_day_horizon(
+        futopt.FAST_TRADING_DAYS, now_et))
+
+
+def _quote_contract(df: pd.DataFrame) -> str | None:
+    """Contrat future dans lequel les prix de la chaîne sont exprimés."""
+    return str(df["quote_contract"].iloc[0]) if "quote_contract" in df and len(df) else None
+
+
+def with_far_expiries(fast: pd.DataFrame, wide: tuple[pd.DataFrame, datetime] | None,
+                      now_et: datetime) -> pd.DataFrame:
+    """Collecte rapide complétée des échéances plus lointaines de la dernière
+    collecte large (14/12/2026 : « Tout » ne portait que sur ~2 jours de bourse
+    pour NQ/ES, contre 14 jours pour les indices).
+
+    OI et IV lointains restent ceux de la collecte large ; temps restant, gamma,
+    delta, GEX et DEX sont recalculés au spot de la collecte rapide. Leur volume
+    est remis à zéro dès que la séance CME a changé : celui de la veille
+    fausserait le HVL du jour."""
+    if wide is None:
+        return fast
+    df, ts = wide
+    if not timedelta(0) <= now_et - ts <= WIDE_MAX_AGE:
+        return fast
+    if _quote_contract(df) != _quote_contract(fast):
+        return fast             # roll entre les deux collectes : prix d'un autre contrat
+    far = df[df["expiry"] > fast["expiry"].max()]
+    if far.empty:
+        return fast
+    far = futopt.reprice_native(far.reset_index(drop=True), float(fast["spot"].iloc[0]), now_et)
+    if (ts + timedelta(hours=6)).date() != (now_et + timedelta(hours=6)).date():
+        far["volume"] = 0.0
+    return pd.concat([fast, far], ignore_index=True)
 
 
 def pull_native_options() -> None:
@@ -286,7 +348,10 @@ def pull_native_options() -> None:
         if cached is not None:
             df_cached, ts = cached
             age_s = (datetime.now(ET) - ts.replace(tzinfo=ET)).total_seconds()
-            if 0 <= age_s < NATIVE_CACHE_FRESH_S:
+            # un snapshot de la collecte rapide (15h36) ne remplace pas la large
+            if (0 <= age_s < NATIVE_CACHE_FRESH_S and "quote_contract" in df_cached
+                    and _is_wide(df_cached, ts.replace(tzinfo=ET))):
+                _WIDE[code] = (df_cached, ts.replace(tzinfo=ET))
                 _seed_native_state(code, df_cached, ts.replace(tzinfo=ET))
                 log.info("%s (natif) : cache de %.0f s, collecte live sautée",
                          code, age_s)
@@ -296,6 +361,7 @@ def pull_native_options() -> None:
             if df is None or df.empty:
                 continue
             now = datetime.now(ET)
+            _WIDE[code] = (df, now)
             store.save_snapshot(code, df, now)
             summary = _seed_native_state(code, df, now)
             store.append_history(summary.as_row())
@@ -306,7 +372,25 @@ def pull_native_options() -> None:
             log.exception("%s : échec de la collecte native", code)
 
 
-def pull_native_options_fast() -> None:
+def archive_open_interest() -> None:
+    """Archive quotidienne de l'open interest NQ sur la chaîne COMPLÈTE
+    (data/oi/NQ/<jour>.parquet). Les snapshots ne gardent que la fenêtre
+    filtrée (~3 échéances, ±8 % du spot) : sans cette archive, l'OI des
+    trimestrielles, fins de mois et hebdos lointaines n'était conservé nulle
+    part — et son historique ne s'achète qu'au prix du schéma `statistics`
+    Databento (34 $ l'année, devis du 2026-10-10)."""
+    if not credentials_present():
+        return
+    try:
+        df = futopt.collect_open_interest("NQ")
+        if df is not None and not df.empty:
+            path = store.save_open_interest("NQ", df, datetime.now(ET))
+            log.info("OI NQ archivé : %s", path.name)
+    except Exception:  # noqa: BLE001 — un échec ne doit rien casser d'autre
+        log.exception("NQ : échec de l'archivage de l'open interest")
+
+
+def pull_native_options_fast(persist: bool = False) -> None:
     """Chaînes d'options natives NQ et ES — FENÊTRE RESSERRÉE (0DTE/1DTE,
     `futopt.FAST_TRADING_DAYS` jours de BOURSE) : moins de contrats à
     souscrire que la fenêtre large, donc une salve dxFeed nettement plus
@@ -321,10 +405,9 @@ def pull_native_options_fast() -> None:
     VERSIONNÉ dans data/.gitignore) — `pull_native_options` reste la seule
     source archivée, à sa cadence basse.
 
-    Effet de bord accepté : entre deux passages de `pull_native_options`,
-    les vues NQ/ES qui lisent STATE (niveaux, murs, heatmap) ne voient plus
-    que la fenêtre 0DTE/1DTE — un mur d'OPEX mensuel au-delà de cette fenêtre
-    n'apparaît que juste après le pull large, pas en continu.
+    STATE reçoit aussi les échéances lointaines de la dernière collecte large,
+    réévaluées au spot du moment (`with_far_expiries`) : « Tout » couvre 14 j en
+    continu. Le snapshot de 15h36 (`persist`) reste, lui, la fenêtre resserrée.
     """
     if not credentials_present():
         return
@@ -334,9 +417,15 @@ def pull_native_options_fast() -> None:
             if df is None or df.empty:
                 continue
             now = datetime.now(ET)
+            if persist:
+                store.save_snapshot(code, df, now)
+            n_fast = len(df)
+            df = with_far_expiries(df, _WIDE.get(code), now)
             summary = _seed_native_state(code, df, now)
-            log.info("%s (natif, rapide) pull ok — spot=%.2f netGEX=%.2f Bn",
-                     code, summary.spot, summary.net_gex / 1e9)
+            log.info("%s (natif, rapide%s) pull ok — spot=%.2f netGEX=%.2f Bn, "
+                     "%d contrats + %d d'échéances lointaines",
+                     code, ", enregistré" if persist else "", summary.spot,
+                     summary.net_gex / 1e9, n_fast, len(df) - n_fast)
         except Exception:  # noqa: BLE001 — un échec ne doit rien casser d'autre
             log.exception("%s : échec de la collecte native rapide", code)
 
@@ -379,6 +468,27 @@ def pull_native_index() -> None:
                      f"{summary.zero_gamma:.0f}" if summary.zero_gamma else "n/a")
         except Exception:  # noqa: BLE001 — un échec ne doit rien casser d'autre
             log.exception("%s : échec de la chaîne d'indice native", symbol)
+
+
+def pull_vxn_live() -> None:
+    """Un point de VXN maison (gex/vxn.py), seulement en séance cash : les
+    options NDX ne cotent pas en dehors."""
+    if not credentials_present() or not market_is_open():
+        return
+    from .vxnlive import LIVE
+    if LIVE.fresh():
+        return                  # le calcul continu (gex/vxnlive.py) tourne : repli inutile
+    try:
+        vxn.update_live()
+    except Exception:  # noqa: BLE001 — un échec ne doit rien casser d'autre
+        log.exception("VXN maison : échec")
+
+
+def refresh_vxn_daily() -> None:
+    try:
+        vxn.refresh_cboe_daily()
+    except Exception:  # noqa: BLE001
+        log.exception("VXN officiel CBOE : échec du rafraîchissement")
 
 
 def _flush_bars(bars: list, source: str) -> None:
@@ -515,9 +625,22 @@ def flush_ticks() -> None:
             #    une série CONTINUE, comparable au jeu de référence. L'ordre
             #    passé est celui du courtier ([actif, suivant]) : c'est lui qui
             #    sert de repli tant qu'aucun volume de veille n'est connu.
-            contracts = [c for c in CAPTURE.contract_order(symbol) if c in per_c]
-            contracts += [c for c in per_c if c not in contracts]
-            keep = roll.dominant(symbol, day, contracts)
+            # Le contrat SORTANT (roulé par le courtier, encore coté jusqu'à son
+            # échéance) va dans son propre dossier : ses prix ne doivent jamais
+            # entrer dans la série du contrat affiché.
+            leaving = CAPTURE.outgoing(symbol)
+            if per_c.get(leaving):
+                part = per_c[leaving]
+                try:
+                    store.append_ticks(symbol, [{**r, "contract": leaving} for _, r in part],
+                                       part[0][0], root="ticks_sortant")
+                except Exception:  # noqa: BLE001 — une écriture ratée ne doit rien casser
+                    log.exception("Capture tick : échec écriture %s (%s)", symbol, leaving)
+            # la liste complète, même sans échange dans la minute : sinon une
+            # minute creuse du dominant écrirait celle de l'autre contrat
+            order = [c for c in CAPTURE.contract_order(symbol) if c != leaving]
+            order += [c for c in per_c if c not in order and c != leaving]
+            keep = roll.dominant(symbol, day, order)
             items = per_c.get(keep) or []
             if not items:
                 continue
@@ -526,6 +649,26 @@ def flush_ticks() -> None:
                 store.append_ticks(symbol, rows_day, items[0][0])
             except Exception:  # noqa: BLE001 — une écriture ratée ne doit rien casser
                 log.exception("Capture tick : échec écriture %s", symbol)
+
+
+def flush_quotes() -> None:
+    """Écrit sur disque les cotations accumulées par la capture (cf.
+    tickcapture.QUOTE_COLUMNS), rangées par séance CME comme les ticks et par
+    heure UTC. Sans GEX_QUOTE_RECORD=1 le tampon reste vide : rien n'est écrit."""
+    from .tickcapture import QUOTE_COLUMNS, _session_day
+    buf, dropped = CAPTURE.drain_quotes()
+    if dropped:
+        log.warning("Cotations : %d abandonnées (tampon plein)", dropped)
+    for symbol, rows in buf.items():
+        groups: dict[tuple[str, str], list] = {}
+        for r in rows:
+            hour = datetime.fromtimestamp(r[0], tz=UTC).strftime("%H")
+            groups.setdefault((_session_day(r[0]), hour), []).append(r)
+        for (day, hour), part in groups.items():
+            try:
+                store.append_quotes(symbol, day, hour, part, QUOTE_COLUMNS)
+            except Exception:  # noqa: BLE001 — une écriture ratée ne doit rien casser
+                log.exception("Cotations : échec écriture %s", symbol)
 
 
 def add_flush_jobs(sched: BackgroundScheduler) -> None:
@@ -540,6 +683,7 @@ def add_flush_jobs(sched: BackgroundScheduler) -> None:
     # job vide vers le parquet journalier de NQ/ES toutes les 60 s. Session dxLink
     # dédiée, sans jamais toucher le flux spot du dashboard.
     sched.add_job(flush_ticks, "interval", seconds=60, max_instances=1, coalesce=True)
+    sched.add_job(flush_quotes, "interval", seconds=60, max_instances=1, coalesce=True)
     # prints bruts d'options : la reconstruction à l'identique du tape
     sched.add_job(flush_optprints, "interval", seconds=60, max_instances=1, coalesce=True)
 
@@ -583,10 +727,93 @@ def resolve_scalp_signals(now: datetime | None = None) -> None:
         log.exception("Résolution des signaux /scalp échouée")
 
 
-def start_scheduler(embedded_capture: bool = True) -> BackgroundScheduler:
+def record_session_close(now: datetime | None = None) -> None:
+    """Relève à 16h00 New York le dernier prix échangé du NQ et de l'ES : c'est la
+    référence du CÔTÉ des murs hors séance (cf. store.last_session_spot), que
+    l'historique de ces futures (collectes de 10h et 14h) ne fournit pas."""
+    day = (now or datetime.now(ET)).strftime("%Y-%m-%d")
+    for code in ("NQ", "ES"):
+        px = CAPTURE.last_price(code)
+        if not px:
+            continue
+        try:
+            store.save_session_close(code, day, px)
+            log.info("%s : clôture cash relevée à %.2f", code, px)
+        except Exception:  # noqa: BLE001 — un relevé manqué ne doit pas tuer le planificateur
+            log.exception("%s : relevé de clôture cash impossible", code)
+
+
+def record_index_basis(now: datetime | None = None) -> None:
+    """Relève l'écart future - indice en séance cash : c'est lui qui convertit
+    les niveaux SPX / NDX quand l'indice ne cote plus (cf. contracts.index_basis).
+    Arrêt à 15:59 : au-delà l'indice se fige et l'écart n'en est plus un."""
+    now = now or datetime.now(ET)
+    if not market_is_open(now) or not time(9, 35) <= now.time() < time(16, 0):
+        return
+    for u in UNDERLYINGS.values():
+        if not u.future or u.role != "target":
+            continue
+        with QUOTES.lock:
+            idx, fut = QUOTES.ticks.get(u.key), QUOTES.ticks.get(u.future)
+            fresh = all(t is not None and t.price and now.timestamp() - t.ts < 60 for t in (idx, fut))
+            prices = (idx.price, fut.price) if fresh else None
+        if prices is None:
+            continue
+        try:
+            contracts.note_index_basis(u.key, u.future, *prices,
+                                       contracts.short_symbol(QUOTES.stream_of(u.future)), now)
+        except Exception:  # noqa: BLE001 — un relevé manqué ne doit pas tuer le planificateur
+            log.exception("%s : relevé du basis impossible", u.key)
+
+
+def start_scheduler(embedded_capture: bool = True, ingest: bool = True) -> BackgroundScheduler:
     """`embedded_capture=False` : la capture (ticks, tape, bougies) vit dans un
-    autre process, le dashboard n'écrit donc AUCUN de ces flux."""
+    autre process, le dashboard n'écrit donc AUCUN de ces flux.
+    `ingest=False` : un processus MOTEUR séparé récupère et calcule les
+    chaînes (cf. gex/livestate.py) ; ce processus web ne garde que le taux du
+    jour (recalculs de greeks) et la vidange du tampon de bougies."""
     sched = BackgroundScheduler(timezone="America/New_York")
+    if embedded_capture:
+        add_flush_jobs(sched)
+    else:
+        sched.add_job(discard_bars, "interval", seconds=30, max_instances=1,
+                      coalesce=True)
+    # par le process web : son flux de prix est celui qui sert aux conversions
+    sched.add_job(record_index_basis, "interval", minutes=1, max_instances=1, coalesce=True)
+    if not ingest:
+        sched.add_job(rates.refresh, "cron", day_of_week="mon-fri", hour=8, minute=15)
+        sched.start()
+        threading.Thread(target=rates.refresh, daemon=True).start()
+        return sched
+    add_ingest_jobs(sched)
+    sched.start()
+    start_initial_pulls()
+    return sched
+
+
+def add_ingest_jobs(sched: BackgroundScheduler) -> None:
+    """Récupération des chaînes et tâches qui en dépendent : portées par le
+    dashboard en mode autonome, par le processus moteur sinon."""
+    # Encours des ETF à levier (page /moc, cf. gex/letf_aum.py) : chaque soir
+    # de semaine, après la publication des valeurs liquidatives, et au
+    # démarrage si le fichier est absent ou périmé.
+    from . import letf_aum
+    sched.add_job(letf_aum.update, "cron", day_of_week="mon-fri", hour=18, minute=10,
+                  max_instances=1, coalesce=True, misfire_grace_time=6 * 3600)
+    # Historique de validation de la page /moc (gex/moc_report.py) : complété
+    # chaque soir de semaine, après la clôture et le vidage des ticks de 16h00,
+    # au lieu d'attendre un lancement manuel du rapport (demande de
+    # l'utilisateur, 2026-10-24). Séances manquantes seulement.
+    from . import moc_report
+    sched.add_job(moc_report.update_all, "cron", day_of_week="mon-fri", hour=16, minute=30,
+                  max_instances=1, coalesce=True, misfire_grace_time=6 * 3600,
+                  id="moc_history")
+    # rattrapage au démarrage (séances manquées pendant un arrêt)
+    sched.add_job(moc_report.update_all, "date",
+                  run_date=datetime.now(ET) + timedelta(seconds=150))
+    if letf_aum.is_stale():
+        sched.add_job(letf_aum.update, "date",
+                      run_date=datetime.now(ET) + timedelta(seconds=90))
     sched.add_job(
         pull_all,
         "interval",
@@ -594,11 +821,14 @@ def start_scheduler(embedded_capture: bool = True) -> BackgroundScheduler:
         max_instances=1,
         coalesce=True,
     )
-    if embedded_capture:
-        add_flush_jobs(sched)
-    else:
-        sched.add_job(discard_bars, "interval", seconds=30, max_instances=1,
-                      coalesce=True)
+    # Collecte forcée AVANT l'ouverture : l'open interest des options d'actions,
+    # d'ETF et d'indices est publié dans la nuit (entre 00h45 et 03h06 ET, relevé
+    # sur 45 jours de snapshots le 11/11/2026), mais `pull_all` ne tourne qu'en
+    # séance — sans ce passage, les murs QQQ/SPY/actions restaient sur l'open
+    # interest de la veille jusqu'au premier relevé de 09h30.
+    sched.add_job(pull_all, "cron", day_of_week="mon-fri", hour=8, minute=0,
+                  kwargs={"force": True}, max_instances=1, coalesce=True,
+                  id="preopen_pull")
     # Options natives NQ/ES — fenêtre LARGE (14 j) : 2 fois/jour seulement
     # depuis le 2026-09-23 (cf. pull_native_options), la fraîcheur intraday
     # étant désormais du ressort de pull_native_options_fast ci-dessous.
@@ -607,6 +837,10 @@ def start_scheduler(embedded_capture: bool = True) -> BackgroundScheduler:
     # au rythme rapide.
     sched.add_job(pull_native_options, "cron", day_of_week="mon-fri",
                   hour="10,14", minute=0, max_instances=1, coalesce=True)
+    # OI de la chaîne NQ complète, une fois par jour : après le Daily Bulletin
+    # FINAL de CME (10h CT = 11h ET), qui fixe l'OI de règlement de la veille.
+    sched.add_job(archive_open_interest, "cron", day_of_week="mon-fri",
+                  hour=11, minute=15, max_instances=1, coalesce=True)
     # Ouverture de la séance CME du dimanche soir (~18h ET = 00h Paris,
     # cf. MARKET_OPEN/market_is_open ci-dessus pour la distinction avec les
     # heures de marché CASH) : les 0DTE du lundi commencent à se négocier dès
@@ -628,16 +862,39 @@ def start_scheduler(embedded_capture: bool = True) -> BackgroundScheduler:
     # cadence bien plus serrée sans reproduire le coût qui justifiait 15 min.
     sched.add_job(pull_native_options_fast, "interval", minutes=3,
                   max_instances=1, coalesce=True)
+    # Snapshot NQ/ES ENREGISTRÉ juste avant 15h45 pour le rapport MOC
+    # (moc_report.snapshot_at lit le dernier snapshot <= 15h45) : sans lui,
+    # les options sur futures manquaient à l'estimation depuis le 24/09 (seules
+    # les collectes larges de 10h/14h étaient sur disque). Fenêtre rapide
+    # (0DTE/1DTE, ce qui pèse à la clôture) : la large (~90-280 s par
+    # sous-jacent) risquerait de finir après 15h45 et d'être ignorée.
+    sched.add_job(pull_native_options_fast, "cron", day_of_week="mon-fri",
+                  hour=15, minute=36, kwargs={"persist": True},
+                  max_instances=1, coalesce=True, id="native_moc_snapshot")
     # Chaînes d'indice natives : ~20 s par chaîne (contre ~90 s sur future),
     # donc une cadence bien plus serrée — supprimer un retard de 15 min pour
     # rafraîchir toutes les 15 min n'aurait aucun sens.
     sched.add_job(pull_native_index, "interval", minutes=3,
                   max_instances=1, coalesce=True)
-    sched.add_job(push_data_repo, "cron", day_of_week="mon-fri", hour=16, minute=20)
-    # Sauvegarde distante après le push git : elle porte ce que GitHub refuse
-    # (archives Databento de plus de 100 Mo). Sans rclone configuré, l'appel
-    # journalise et se retire.
-    sched.add_job(backup.run, "cron", day_of_week="mon-fri", hour=16, minute=30)
+    # VXN maison : chaîne NDX COMPLÈTE toutes les 15 min (~3-4 min de collecte,
+    # la ±8 % à 3 min ci-dessus est trop étroite pour 30 jours). Les options
+    # NDX n'ont pas de séance étendue : 9h30-16h15 ET (cf. market_is_open).
+    sched.add_job(pull_vxn_live, "cron", day_of_week="mon-fri", hour="9-16",
+                  minute="0,15,30,45", max_instances=1, coalesce=True)
+    # VXN officiel CBOE (quotidien, gratuit). L'heure de publication de la
+    # séance du jour varie (26/10 : présente à 18h17 ET ; 27/10 : absente à
+    # 18h29 ET) : trois tentatives, le fichier étant réécrit en entier.
+    sched.add_job(refresh_vxn_daily, "cron", day_of_week="mon-fri", hour="19,21",
+                  minute=0, max_instances=1, coalesce=True)
+    sched.add_job(refresh_vxn_daily, "cron", day_of_week="tue-sat", hour=7, minute=0,
+                  max_instances=1, coalesce=True, id="vxn_daily_lendemain")
+    sched.add_job(record_session_close, "cron", day_of_week="mon-fri", hour=16, minute=0,
+                  second=5, max_instances=1, coalesce=True)
+    # 17h20 ET (23h20 à Paris) : après la clôture des futures à 17h ET. À 16h20,
+    # la dernière heure de la séance manquait à la sauvegarde du jour.
+    sched.add_job(push_data_repo, "cron", day_of_week="mon-fri", hour=17, minute=20)
+    # La sauvegarde rclone vers Drive n'est plus planifiée (11/11/2026) :
+    # l'utilisateur la gère lui-même. `python -m gex.backup` reste disponible.
     # Taux sans risque : le SOFR de la veille est publié ~8h ET, on le récupère
     # à 8h15 pour la journée (cf. gex/rates). Le week-end reprend le dernier
     # ouvré, ce qui convient.
@@ -646,7 +903,9 @@ def start_scheduler(embedded_capture: bool = True) -> BackgroundScheduler:
     # calibration a posteriori, pas une donnée de marché — 2 min suffit large.
     sched.add_job(resolve_scalp_signals, "interval", minutes=2, max_instances=1,
                   coalesce=True)
-    sched.start()
+
+
+def start_initial_pulls() -> None:
     # Premier chargement du taux au démarrage (dans un thread : ne pas bloquer
     # le lancement sur un appel réseau ; repli sur la constante si indisponible).
     threading.Thread(target=rates.refresh, daemon=True).start()
@@ -659,4 +918,3 @@ def start_scheduler(embedded_capture: bool = True) -> BackgroundScheduler:
     threading.Thread(target=pull_native_options_fast, daemon=True).start()
     threading.Thread(target=pull_native_options, daemon=True).start()
     threading.Thread(target=pull_native_index, daemon=True).start()
-    return sched
